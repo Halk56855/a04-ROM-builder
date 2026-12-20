@@ -1,0 +1,95 @@
+name: AOSP14-Lite Manifest & Trees Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      aosp_branch:
+        description: "AOSP manifest branch"
+        required: true
+        default: "android-14.0.0_r67"
+      trees_revision:
+        description: "Revision for A04 device/vendor/kernel trees"
+        required: true
+        default: "lineage-22.2"
+      sync_jobs:
+        description: "Parallel repo sync jobs"
+        required: true
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-and-sync-trees:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Check runner disk space
+        run: df -h
+
+      - name: Install repo and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git-core curl python3 python3-pip ca-certificates gnupg flex bison \
+            build-essential zip unzip rsync jq
+
+          mkdir -p ~/.bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
+          chmod a+rx ~/.bin/repo
+          echo "$HOME/.bin" >> "$GITHUB_PATH"
+
+      - name: Configure git identity for repo
+        run: |
+          git config --global user.name "CI Builder"
+          git config --global user.email "ci@example.local"
+          git config --global color.ui false
+
+      - name: Init AOSP manifest (shallow)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/aosp14-lite"
+          cd "$GITHUB_WORKSPACE/aosp14-lite"
+          repo init -u https://android.googlesource.com/platform/manifest \
+            -b "${{ inputs.aosp_branch }}" \
+            --depth=1
+
+      - name: Write local_manifests for Samsung A04 trees
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/aosp14-lite/.repo/local_manifests"
+          cat <<EOF > "$GITHUB_WORKSPACE/aosp14-lite/.repo/local_manifests/a04.xml"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remote name="a04" fetch="https://github.com/A04-Trees-and-ROMs/" />
+
+            <project path="device/samsung/a04" name="android_device_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
+            <project path="vendor/samsung/a04" name="android_vendor_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
+            <project path="kernel/samsung/a04" name="android_kernel_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
+          </manifest>
+          EOF
+          cat "$GITHUB_WORKSPACE/aosp14-lite/.repo/local_manifests/a04.xml"
+
+      - name: Sync A04 device, vendor, and kernel trees
+        run: |
+          cd "$GITHUB_WORKSPACE/aosp14-lite"
+          repo sync -c -j"${{ inputs.sync_jobs }}" --force-sync --no-clone-bundle --no-tags \
+            device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04
+
+      - name: Verify expected tree files & branch mismatch warning
+        run: |
+          cd "$GITHUB_WORKSPACE/aosp14-lite"
+          ls -la device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04
+          test -f device/samsung/a04/AndroidProducts.mk
+          test -f device/samsung/a04/BoardConfig.mk
+          test -f vendor/samsung/a04/a04-vendor.mk
+
+          if [ "${{ inputs.trees_revision }}" = "lineage-22.2" ] && [[ "${{ inputs.aosp_branch }}" == android-14* ]]; then
+            echo "::warning::Trees revision is lineage-22.2 while AOSP branch is ${{ inputs.aosp_branch }}. Expect Soong/SELinux/HIDL mismatches if you attempt a full build."
+          fi
+
+      - name: Upload local_manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a04-local-manifest
+          path: aosp14-lite/.repo/local_manifests/a04.xml
+          if-no-files-found: error
