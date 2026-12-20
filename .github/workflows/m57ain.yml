@@ -1,149 +1,211 @@
-name: Build Nura Linux for SM-A045F (Fixed boot-deploy + Gofile)
+name: Build A045F Kernels (BoardConfig Auto-Read)
 
 on:
   workflow_dispatch:
     inputs:
-      gofile_upload_mode:
-        description: "Gofile upload mode: individual or tar"
+      target:
+        description: "المسار: both أو touchdirt أو mainline"
         type: choice
         required: true
-        default: "individual"
+        default: "both"
         options:
-          - individual
-          - tar
+          - both
+          - touchdirt
+          - mainline
+      enable_permissive:
+        description: "دمج touchdirt-permissive.config مع TouchDirt؟"
+        type: boolean
+        default: false
+      enable_virt_config:
+        description: "دمج virt.config مع defconfig في Mainline؟"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  build-a045f:
+  read-boardconfig:
+    runs-on: ubuntu-24.04
+    outputs:
+      board_base: ${{ steps.parse.outputs.board_base }}
+      board_pagesize: ${{ steps.parse.outputs.board_pagesize }}
+      board_header: ${{ steps.parse.outputs.board_header }}
+      board_cmdline: ${{ steps.parse.outputs.board_cmdline }}
+    steps:
+      - name: Checkout Device Tree (lineage-22.2)
+        uses: actions/checkout@v4
+        with:
+          repository: A04-Trees-and-ROMs/android_device_samsung_a04
+          ref: lineage-22.2
+          path: device_tree
+          fetch-depth: 1
+
+      - name: Parse BoardConfig.mk
+        id: parse
+        run: |
+          set -euo pipefail
+          BC="device_tree/BoardConfig.mk"
+          test -f "$BC"
+          echo "=== BoardConfig.mk boot lines ==="
+          grep -iE "BOARD_KERNEL_BASE|BOARD_KERNEL_PAGESIZE|BOARD_BOOTIMG_HEADER_VERSION|BOARD_KERNEL_CMDLINE" "$BC" || true
+
+          extract_val() {
+            local key="$1"
+            local default_val="$2"
+            local val
+            val=$(grep -E "^[[:space:]]*${key}[[:space:]]*:=" "$BC" | tail -n 1 | sed -E 's/^[^:=]*:=[[:space:]]*//; s/#.*$//; s/"//g; s/[[:space:]]*$//' || true)
+            echo "${val:-$default_val}"
+          }
+
+          BASE=$(extract_val "BOARD_KERNEL_BASE" "0x40078000")
+          PAGESIZE=$(extract_val "BOARD_KERNEL_PAGESIZE" "2048")
+          HEADER=$(extract_val "BOARD_BOOTIMG_HEADER_VERSION" "2")
+          CMDLINE=$(extract_val "BOARD_KERNEL_CMDLINE" "androidboot.hardware=mt6765 loop.max_part=7")
+
+          echo "board_base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "board_pagesize=$PAGESIZE" >> "$GITHUB_OUTPUT"
+          echo "board_header=$HEADER" >> "$GITHUB_OUTPUT"
+          echo "board_cmdline=$CMDLINE" >> "$GITHUB_OUTPUT"
+
+  build-touchdirt:
+    needs: read-boardconfig
+    if: ${{ inputs.target == 'both' || inputs.target == 'touchdirt' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: Checkout TouchDirt Kernel & Vendor
         uses: actions/checkout@v4
+        with:
+          repository: DaniTheSillyFem/android_kernel_samsung_a04
+          ref: main
+          path: kernel_src
+          fetch-depth: 1
 
-      - name: Install host dependencies
+      - name: Install build dependencies
         run: |
-          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y curl jq git python3 android-tools-mkbootimg
+          sudo apt-get install -y bc bison build-essential ccache flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu python3 git mkbootimg
 
-      - name: Prepare pmbootstrap device package & DTB hooks
+      - name: Configure & compile TouchDirt (touchdirt-a04_defconfig)
         run: |
           set -euo pipefail
-          PM_WORK="${GITHUB_WORKSPACE}/pm_work"
-          mkdir -p "$PM_WORK" output img_only
+          cd kernel_src
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          mkdir -p out
 
-          DEV_APKBUILD="$(find "${GITHUB_WORKSPACE}" -path "*device-samsung-a045f*/APKBUILD" | head -n 1 || true)"
-          if [ -n "$DEV_APKBUILD" ]; then
-            echo "Found device APKBUILD: $DEV_APKBUILD"
-            python3 "${GITHUB_WORKSPACE}/tools/patch_apkbuild.py" "$DEV_APKBUILD"
+          FRAGS=""
+          [ -f arch/arm64/configs/touchdirt.config ] && FRAGS="$FRAGS arch/arm64/configs/touchdirt.config"
+          if [ "${{ inputs.enable_permissive }}" = "true" ] && [ -f arch/arm64/configs/touchdirt-permissive.config ]; then
+            FRAGS="$FRAGS arch/arm64/configs/touchdirt-permissive.config"
           fi
 
-          DEVINFO="$(find "${GITHUB_WORKSPACE}" -name "deviceinfo" | grep -i "a045f" | head -n 1 || true)"
-          if [ -n "$DEVINFO" ]; then
-            echo "Found deviceinfo: $DEVINFO"
-            if grep -q "^deviceinfo_devicetree=" "$DEVINFO"; then
-              sed -i 's/^deviceinfo_devicetree=.*/deviceinfo_devicetree="mt6765_a04_eur_open_00"/' "$DEVINFO"
-            fi
-          fi
-
-      - name: Run pmbootstrap install with DTB & android-tools pre-fix
-        env:
-          PM_WORK: ${{ github.workspace }}/pm_work
-          NURA_WORK: ${{ github.workspace }}/nura_work
-        run: |
-          set -euo pipefail
-
-          prepare_chroot_dtbs() {
-            local rootfs="$1"
-            [ -d "$rootfs" ] || return 0
-            mkdir -p "$rootfs/boot/dtbs" "$rootfs/usr/share/dtb"
-            find "$rootfs/boot" -maxdepth 1 -name "*.dtb" -exec cp -f {} "$rootfs/boot/dtbs/" \; 2>/dev/null || true
-            find "$rootfs/boot" -maxdepth 1 -name "*.dtb" -exec cp -f {} "$rootfs/usr/share/dtb/" \; 2>/dev/null || true
-          }
-
-          if [ ! -f "$PM_WORK/config_abuild.ini" ] && [ -d "$NURA_WORK/pmbootstrap" ]; then
-            yes "" | python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" init || true
-          fi
-
-          ROOTFS_CHROOT="$PM_WORK/chroot_rootfs_samsung-a045f"
-          if [ -d "$NURA_WORK/pmbootstrap" ]; then
-            prepare_chroot_dtbs "$ROOTFS_CHROOT"
-            python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" chroot -r -- apk add --no-cache android-tools || true
-            prepare_chroot_dtbs "$ROOTFS_CHROOT"
-
-            if ! python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" install --no-fde; then
-              echo "Retrying after syncing DTBs into chroot..."
-              prepare_chroot_dtbs "$ROOTFS_CHROOT"
-              python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" chroot -r -- apk add --no-cache android-tools
-              python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" install --no-fde
-            fi
-
-            python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" export --odin || \
-              python3 "$NURA_WORK/pmbootstrap/pmbootstrap.py" -w "$PM_WORK" export || true
+          if [ -n "$FRAGS" ]; then
+            KCONFIG_CONFIG="$(pwd)/out/.config" ./scripts/kconfig/merge_config.sh -m -O out arch/arm64/configs/touchdirt-a04_defconfig $FRAGS
+            make O=out olddefconfig
           else
-            echo "ERROR: nura_work/pmbootstrap not found."
-            exit 1
+            make O=out touchdirt-a04_defconfig
           fi
 
-      - name: Collect IMG files only
-        run: |
-          set -euo pipefail
-          mkdir -p img_only tmp_img
+          make O=out -j$(nproc)
 
-          find pm_work output -type f -name "*.img" -exec cp -f {} img_only/ \; 2>/dev/null || true
-          find pm_work output -type f \( -name "*.tar" -o -name "*.tar.md5" \) 2>/dev/null | while read -r arc; do
-            sub="tmp_img/$(basename "$arc")_$$"
-            mkdir -p "$sub"
-            tar -xf "$arc" -C "$sub" 2>/dev/null || true
-            find "$sub" -type f -name "*.img" -exec cp -f {} img_only/ \;
-          done
-
-          COUNT=$(find img_only -maxdepth 1 -type f -name "*.img" | wc -l)
-          echo "IMG count: $COUNT"
-          test "$COUNT" -gt 0
-          ls -lh img_only/
-          tar -cf output/NURA_A045F_IMG_ONLY.tar -C img_only .
-
-      - name: Upload IMG files to Gofile
+      - name: Package boot-touchdirt.img
         env:
-          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          BOARD_BASE: ${{ needs.read-boardconfig.outputs.board_base }}
+          BOARD_PAGESIZE: ${{ needs.read-boardconfig.outputs.board_pagesize }}
+          BOARD_HEADER: ${{ needs.read-boardconfig.outputs.board_header }}
+          BOARD_CMDLINE: ${{ needs.read-boardconfig.outputs.board_cmdline }}
         run: |
           set -euo pipefail
-          SERVER=$(curl -fsSL https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
-          test -n "$SERVER"
-
-          AUTH_ARGS=()
-          if [ -n "${GOFILE_TOKEN:-}" ]; then
-            AUTH_ARGS=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
-          fi
-
-          upload_file() {
-            local f="$1"
-            local resp status page
-            resp=$(curl -fsSL "${AUTH_ARGS[@]}" -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile")
-            echo "$resp" | jq .
-            status=$(echo "$resp" | jq -r '.status // empty')
-            page=$(echo "$resp" | jq -r '.data.downloadPage // empty')
-            test "$status" = "ok" && test -n "$page"
-            echo "- **$(basename "$f")**: $page" >> "$GITHUB_STEP_SUMMARY"
-          }
-
-          if [ "${{ inputs.gofile_upload_mode }}" = "tar" ]; then
-            upload_file "output/NURA_A045F_IMG_ONLY.tar"
+          mkdir -p dist
+          if [ -f kernel_src/out/arch/arm64/boot/Image.gz-dtb ]; then
+            IMG="kernel_src/out/arch/arm64/boot/Image.gz-dtb"
+          elif [ -f kernel_src/out/arch/arm64/boot/Image.gz ]; then
+            IMG="kernel_src/out/arch/arm64/boot/Image.gz"
           else
-            for img in img_only/*.img; do
-              [ -f "$img" ] || continue
-              upload_file "$img"
-            done
+            IMG="kernel_src/out/arch/arm64/boot/Image"
           fi
 
-      - name: Upload backup artifact
+          mkbootimg \
+            --kernel "$IMG" \
+            --ramdisk /dev/null \
+            --base "$BOARD_BASE" \
+            --pagesize "$BOARD_PAGESIZE" \
+            --header_version "$BOARD_HEADER" \
+            --cmdline "$BOARD_CMDLINE" \
+            -o dist/boot-touchdirt.img
+          ls -lh dist/boot-touchdirt.img
+
+      - name: Upload TouchDirt artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nura-a045f-img-only
-          path: |
-            img_only/*.img
-            output/NURA_A045F_IMG_ONLY.tar
-          retention-days: 7
+          name: sm-a045f-touchdirt-boot
+          path: dist/boot-touchdirt.img
+          retention-days: 14
+
+  build-mainline-mt6765:
+    needs: read-boardconfig
+    if: ${{ inputs.target == 'both' || inputs.target == 'mainline' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout MT6765 Mainline
+        uses: actions/checkout@v4
+        with:
+          repository: Linux-Mainline-on-MT6765/linux-mt6765
+          ref: master
+          path: kernel_src
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu python3 git device-tree-compiler mkbootimg
+
+      - name: Configure & compile Mainline Image.gz + DTBs
+        run: |
+          set -euo pipefail
+          cd kernel_src
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          mkdir -p out
+
+          if [ "${{ inputs.enable_virt_config }}" = "true" ] && [ -f arch/arm64/configs/virt.config ]; then
+            KCONFIG_CONFIG="$(pwd)/out/.config" ./scripts/kconfig/merge_config.sh -m -O out arch/arm64/configs/defconfig arch/arm64/configs/virt.config
+            make O=out olddefconfig
+          else
+            make O=out defconfig
+          fi
+
+          make O=out -j$(nproc) Image.gz dtbs
+
+      - name: Package Mainline DTB artifacts
+        env:
+          BOARD_BASE: ${{ needs.read-boardconfig.outputs.board_base }}
+          BOARD_PAGESIZE: ${{ needs.read-boardconfig.outputs.board_pagesize }}
+          BOARD_HEADER: ${{ needs.read-boardconfig.outputs.board_header }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/dtbs
+          cp kernel_src/out/arch/arm64/boot/Image.gz dist/
+          find kernel_src/out/arch/arm64/boot/dts/mediatek/ -name "*.dtb" -exec cp {} dist/dtbs/ \; 2>/dev/null || true
+
+          DTB=$(find dist/dtbs -name "*a04*.dtb" -o -name "*mt6765*.dtb" 2>/dev/null | head -n 1 || true)
+          if [ -n "$DTB" ]; then
+            cat dist/Image.gz "$DTB" > dist/Image.gz-dtb
+            mkbootimg \
+              --kernel dist/Image.gz-dtb \
+              --ramdisk /dev/null \
+              --base "$BOARD_BASE" \
+              --pagesize "$BOARD_PAGESIZE" \
+              --header_version "$BOARD_HEADER" \
+              --cmdline "console=tty0" \
+              -o dist/boot-mainline-experimental.img
+          fi
+          ls -lh dist/ dist/dtbs/ 2>/dev/null || true
+
+      - name: Upload Mainline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6765-mainline-experimental
+          path: dist/*
+          retention-days: 14
