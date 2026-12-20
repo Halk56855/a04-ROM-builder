@@ -1,352 +1,194 @@
-name: Build Nura Linux for SM-A045F (Complete)
+name: Build A045F Kernels (TouchDirt & MT6765 Mainline)
 
 on:
   workflow_dispatch:
     inputs:
-      defconfig_name:
-        description: "Primary defconfig (a04_00_defconfig or a04_defconfig)"
+      target:
+        description: "المسار المطلوب: touchdirt (Halium/Droidian) أو mainline (تجريبي) أو both"
+        type: choice
         required: true
-        default: "a04_00_defconfig"
-      fallback_defconfig:
-        description: "Fallback defconfig if primary fails"
-        required: true
-        default: "a04_defconfig"
-      ui_choice:
-        description: "UI (console, phosh, plasma-mobile)"
-        required: true
-        default: "console"
+        default: "both"
+        options:
+          - both
+          - touchdirt
+          - mainline
+      enable_permissive:
+        description: "دمج touchdirt-permissive.config مع كيرنل TouchDirt؟"
+        type: boolean
+        default: false
+      enable_virt_config:
+        description: "دمج virt.config مع defconfig في نواة MT6765 Mainline؟"
+        type: boolean
+        default: true
+      enable_hardening_config:
+        description: "دمج hardening.config مع نواة MT6765 Mainline؟"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  build-a045f:
+  build-touchdirt:
+    if: ${{ inputs.target == 'both' || inputs.target == 'touchdirt' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: Checkout TouchDirt kernel source
         uses: actions/checkout@v4
+        with:
+          repository: DaniTheSillyFem/android_kernel_samsung_a04
+          ref: main
+          path: kernel_src
+          fetch-depth: 1
 
-      - name: Install host dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git python3 python3-pip openssl kpartx udev bc bison flex \
-            libssl-dev libncurses-dev build-essential device-tree-compiler \
-            android-sdk-libsparse-utils wget tar xz-utils cpio zip unzip file kmod
+            bc bison build-essential ccache flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu python3 git curl wget mkbootimg
 
-      - name: Download GCC & Clang Toolchain
+      - name: Configure TouchDirt defconfig & fragments
         run: |
-          rm -rf "$GITHUB_WORKSPACE/toolchain"
-          mkdir -p "$GITHUB_WORKSPACE/toolchain/gcc" "$GITHUB_WORKSPACE/toolchain/clang"
+          cd kernel_src
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
 
-          cd "$GITHUB_WORKSPACE/toolchain/gcc"
-          wget -q --show-progress --retry-connrefused --waitretry=2 --read-timeout=30 -t 5 \
-            "https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/arm-gnu-toolchain-14.2.rel1-x86_64-aarch64-none-linux-gnu.tar.xz" \
-            -O gcc.tar.xz || \
-          wget -q --show-progress --retry-connrefused --waitretry=2 --read-timeout=30 -t 5 \
-            "https://github.com/ravindu644/Android-Kernel-Tutorials/releases/download/toolchains/arm-gnu-toolchain-14.2.rel1-x86_64-aarch64-none-linux-gnu.tar.xz" \
-            -O gcc.tar.xz
-          tar -xf gcc.tar.xz -C ./
-          rm -f gcc.tar.xz
-
-          cd "$GITHUB_WORKSPACE/toolchain/clang"
-          wget -q --show-progress --retry-connrefused --waitretry=2 --read-timeout=30 -t 5 \
-            "https://github.com/ravindu644/Android-Kernel-Tutorials/releases/download/toolchains/clang-r383902.tar.gz" \
-            -O clang.tar.gz
-          tar -xzf clang.tar.gz -C ./
-          rm -f clang.tar.gz
-
-          echo "=== Verifying toolchains ==="
-          find "$GITHUB_WORKSPACE/toolchain/gcc" -name "aarch64-none-linux-gnu-gcc" -type f -executable
-          find "$GITHUB_WORKSPACE/toolchain/clang" -name "clang" -type f -executable
-
-          cd "$GITHUB_WORKSPACE"
-
-      - name: Clone Nura repos and A04 trees
-        run: |
-          PMAPORTS_DIR="/home/runner/.local/var/pmbootstrap/cache_git/pmaports"
-          mkdir -p "$GITHUB_WORKSPACE/nura_work" "$GITHUB_WORKSPACE/a04_trees" \
-                   "/home/runner/.local/var/pmbootstrap/cache_git"
-
-          git clone --depth=1 https://gitlab.nura.eco/nura/pmbootstrap.git "$GITHUB_WORKSPACE/nura_work/pmbootstrap"
-          git clone --depth=1 https://gitlab.nura.eco/nura/pmaports.git "$PMAPORTS_DIR"
-          git -C "$PMAPORTS_DIR" remote add pmos https://gitlab.postmarketos.org/postmarketOS/pmaports.git || true
-          git -C "$PMAPORTS_DIR" fetch --depth=1 pmos main:refs/remotes/pmos/main || true
-          git -C "$PMAPORTS_DIR" show-ref | grep -E "pmos/main|HEAD|main" || true
-
-          git clone --depth=1 https://github.com/A04-Trees-and-ROMs/android_device_samsung_a04.git "$GITHUB_WORKSPACE/a04_trees/device"
-          git clone --depth=1 https://github.com/A04-Trees-and-ROMs/android_vendor_samsung_a04.git "$GITHUB_WORKSPACE/a04_trees/vendor"
-          git clone --depth=1 https://github.com/A04-Trees-and-ROMs/android_kernel_samsung_a04.git "$GITHUB_WORKSPACE/a04_trees/kernel"
-
-          chmod +x "$GITHUB_WORKSPACE/nura_work/pmbootstrap/pmbootstrap.py"
-          sudo ln -sf "$GITHUB_WORKSPACE/nura_work/pmbootstrap/pmbootstrap.py" /usr/local/bin/pmbootstrap
-          echo "/usr/local/bin" >> "$GITHUB_PATH"
-
-      - name: Build SM-A045F Kernel with Clang & GCC
-        run: |
-          GCC_BIN_DIR=$(dirname "$(find "$GITHUB_WORKSPACE/toolchain/gcc" -name "aarch64-none-linux-gnu-gcc" -type f -executable | head -n 1)")
-          CLANG_BIN_DIR=$(dirname "$(find "$GITHUB_WORKSPACE/toolchain/clang" -name "clang" -type f -executable | head -n 1)")
-
-          if [ -z "$GCC_BIN_DIR" ] || [ -z "$CLANG_BIN_DIR" ]; then
-            echo "ERROR: Missing GCC or Clang binary!"
-            exit 1
+          FRAGMENTS=""
+          for f in arch/arm64/configs/touchdirt.config; do
+            [ -f "$f" ] && FRAGMENTS="$FRAGMENTS $f"
+          done
+          if [ "${{ inputs.enable_permissive }}" = "true" ] && [ -f arch/arm64/configs/touchdirt-permissive.config ]; then
+            FRAGMENTS="$FRAGMENTS arch/arm64/configs/touchdirt-permissive.config"
           fi
 
-          export PATH="$CLANG_BIN_DIR:$GCC_BIN_DIR:$PATH"
-          echo "Using CLANG_BIN_DIR=$CLANG_BIN_DIR"
-          echo "Using GCC_BIN_DIR=$GCC_BIN_DIR"
-          clang --version | head -n 2
-          aarch64-none-linux-gnu-gcc --version | head -n 2
-
-          mkdir -p "$GITHUB_WORKSPACE/kernel_out/modules"
-          cd "$GITHUB_WORKSPACE/a04_trees/kernel"
-          rm -rf out
-
-          MAKE_COMMON=(
-            -j$(nproc)
-            O=out
-            ARCH=arm64
-            CC=clang
-            CLANG_TRIPLE=aarch64-linux-gnu-
-            CROSS_COMPILE=aarch64-none-linux-gnu-
-          )
-
-          if ! make "${MAKE_COMMON[@]}" "${{ inputs.defconfig_name }}"; then
-            echo "Primary defconfig (${{ inputs.defconfig_name }}) failed, trying ${{ inputs.fallback_defconfig }}..."
-            rm -rf out
-            make "${MAKE_COMMON[@]}" "${{ inputs.fallback_defconfig }}"
-          fi
-
-          if [ -x scripts/config ] && [ -f out/.config ]; then
-            ./scripts/config --file out/.config --enable CONFIG_VT --enable CONFIG_DRM_FBDEV_EMULATION
-          fi
-
-          make "${MAKE_COMMON[@]}" olddefconfig
-
-          if command -v ld.lld >/dev/null 2>&1; then
-            make "${MAKE_COMMON[@]}" LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip Image.gz dtbs modules || \
-            make "${MAKE_COMMON[@]}" Image.gz dtbs modules
+          mkdir -p out
+          if [ -n "$FRAGMENTS" ]; then
+            KCONFIG_CONFIG="$(pwd)/out/.config" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+              ./scripts/kconfig/merge_config.sh -m -O out arch/arm64/configs/touchdirt-a04_defconfig $FRAGMENTS
+            make O=out olddefconfig
           else
-            make "${MAKE_COMMON[@]}" Image.gz dtbs modules
+            make O=out touchdirt-a04_defconfig
           fi
 
-          make "${MAKE_COMMON[@]}" INSTALL_MOD_PATH="$GITHUB_WORKSPACE/kernel_out/modules" modules_install || true
+          ./scripts/config --file out/.config \
+            -e SYSVIPC -e FHANDLE -e DEVTMPFS -e DEVTMPFS_MOUNT \
+            -e CGROUPS -e NAMESPACES -e USER_NS -e PID_NS -e NET_NS || true
+          make O=out olddefconfig
 
-          if [ -f out/include/config/kernel.release ]; then
-            cat out/include/config/kernel.release > "$GITHUB_WORKSPACE/kernel_out/kernel.release"
-          fi
-
-          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then
-            cp out/arch/arm64/boot/Image.gz-dtb "$GITHUB_WORKSPACE/kernel_out/vmlinuz"
-          elif [ -f out/arch/arm64/boot/Image.gz ]; then
-            cp out/arch/arm64/boot/Image.gz "$GITHUB_WORKSPACE/kernel_out/vmlinuz"
-          elif [ -f out/arch/arm64/boot/Image ]; then
-            cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/kernel_out/vmlinuz"
-          fi
-
-          if [ ! -f "$GITHUB_WORKSPACE/kernel_out/vmlinuz" ]; then
-            echo "ERROR: vmlinuz was not generated!"
-            exit 1
-          fi
-
-          find out/arch/arm64/boot/dts -name "*.dtb" -exec cp {} "$GITHUB_WORKSPACE/kernel_out/" \; 2>/dev/null || true
-          find out/arch/arm64/boot/dts -name "*.dtbo" -exec cp {} "$GITHUB_WORKSPACE/kernel_out/" \; 2>/dev/null || true
-          ls -lh "$GITHUB_WORKSPACE/kernel_out"
-
-      - name: Create device-samsung-a045f and linux-samsung-a045f packages
+      - name: Compile TouchDirt kernel
         run: |
-          PMAPORTS_DIR="/home/runner/.local/var/pmbootstrap/cache_git/pmaports"
-          DEV_DIR="$PMAPORTS_DIR/device/testing/device-samsung-a045f"
-          KRN_DIR="$PMAPORTS_DIR/device/testing/linux-samsung-a045f"
-          rm -rf "$DEV_DIR" "$KRN_DIR"
-          mkdir -p "$DEV_DIR" "$KRN_DIR/src_files/lib/modules"
+          cd kernel_src
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make O=out -j$(nproc)
+          ls -lh out/arch/arm64/boot/
 
-          cp "$GITHUB_WORKSPACE/kernel_out/vmlinuz" "$KRN_DIR/vmlinuz"
-          cp "$GITHUB_WORKSPACE/kernel_out/vmlinuz" "$KRN_DIR/src_files/vmlinuz"
-          cp "$GITHUB_WORKSPACE/kernel_out"/*.dtb "$KRN_DIR/src_files/" 2>/dev/null || true
-          cp "$GITHUB_WORKSPACE/kernel_out"/*.dtbo "$KRN_DIR/src_files/" 2>/dev/null || true
-
-          if [ -d "$GITHUB_WORKSPACE/kernel_out/modules/lib/modules" ]; then
-            cp -rL "$GITHUB_WORKSPACE/kernel_out/modules/lib/modules"/* "$KRN_DIR/src_files/lib/modules/" 2>/dev/null || true
-          fi
-
-          find "$KRN_DIR/src_files/lib/modules" -type l \( -name "source" -o -name "build" \) -delete 2>/dev/null || true
-
-          KVER=$(cat "$GITHUB_WORKSPACE/kernel_out/kernel.release" 2>/dev/null | tr -d '[:space:]' || true)
-          if [ -z "$KVER" ]; then
-            KVER=$(ls -1 "$KRN_DIR/src_files/lib/modules" 2>/dev/null | head -n 1 || true)
-          fi
-          if [ -z "$KVER" ]; then
-            KVER="4.19.191-ga112ae5ab930"
-          fi
-          FLAVOR="a045f"
-
-          DTB_NAME=""
-          if [ -f "$GITHUB_WORKSPACE/kernel_out/mt6765_a04_eur_open_00.dtb" ]; then
-            DTB_NAME="mt6765_a04_eur_open_00"
+      - name: Package boot-touchdirt.img
+        run: |
+          mkdir -p dist
+          if [ -f kernel_src/out/arch/arm64/boot/Image.gz-dtb ]; then
+            IMG="kernel_src/out/arch/arm64/boot/Image.gz-dtb"
+          elif [ -f kernel_src/out/arch/arm64/boot/Image.gz ]; then
+            IMG="kernel_src/out/arch/arm64/boot/Image.gz"
           else
-            FIRST_DTB=$(ls -1 "$GITHUB_WORKSPACE/kernel_out"/*.dtb 2>/dev/null | head -n 1 || true)
-            if [ -n "$FIRST_DTB" ]; then
-              DTB_NAME=$(basename "$FIRST_DTB" .dtb)
-            else
-              DTB_NAME="mt6765"
-            fi
+            IMG="kernel_src/out/arch/arm64/boot/Image"
           fi
 
-          mkdir -p "$KRN_DIR/src_files/lib/modules/$KVER/kernel"
-          depmod -b "$KRN_DIR/src_files" "$KVER" 2>/dev/null || true
-          if [ ! -f "$KRN_DIR/src_files/lib/modules/$KVER/modules.dep" ]; then
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.dep"
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.dep.bin"
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.alias"
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.alias.bin"
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.symbols"
-            touch "$KRN_DIR/src_files/lib/modules/$KVER/modules.symbols.bin"
-          fi
+          # راجع BoardConfig.mk في شجرة الجهاز لمطابقة base و pagesize و cmdline
+          mkbootimg \
+            --kernel "$IMG" \
+            --ramdisk /dev/null \
+            --base 0x40078000 \
+            --pagesize 2048 \
+            --cmdline "androidboot.hardware=mt6765 loop.max_part=7" \
+            -o dist/boot-touchdirt.img
 
-          PAGESIZE=$(grep -rn "BOARD_KERNEL_PAGESIZE" "$GITHUB_WORKSPACE/a04_trees/device/" 2>/dev/null | head -n 1 | grep -oE '[0-9]+' || true)
-          BASE_ADDR=$(grep -rn "BOARD_KERNEL_BASE" "$GITHUB_WORKSPACE/a04_trees/device/" 2>/dev/null | head -n 1 | grep -oE '0x[0-9a-fA-F]+' || true)
-          CMDLINE=$(grep -rn "BOARD_KERNEL_CMDLINE" "$GITHUB_WORKSPACE/a04_trees/device/" 2>/dev/null | head -n 1 | sed -E 's/.*:= *//' | tr -d '"' || true)
+          cp kernel_src/out/.config dist/touchdirt.config.used
+          ls -lh dist/
 
-          : "${PAGESIZE:=2048}"
-          : "${BASE_ADDR:=0x40078000}"
-          : "${CMDLINE:=bootopt=64S3,32N2,64N2}"
-
-          cat <<EOF > "$DEV_DIR/deviceinfo"
-          deviceinfo_format_version="0"
-          deviceinfo_name="Samsung Galaxy A04 (SM-A045F)"
-          deviceinfo_codename="a045f"
-          deviceinfo_manufacturer="Samsung"
-          deviceinfo_arch="aarch64"
-          deviceinfo_chassis="handset"
-          deviceinfo_flash_methods="heimdall"
-          deviceinfo_generate_bootimg="true"
-          deviceinfo_header_version="2"
-          deviceinfo_dtb="$DTB_NAME"
-          deviceinfo_flash_pagesize="$PAGESIZE"
-          deviceinfo_flash_offset_base="$BASE_ADDR"
-          deviceinfo_kernel_cmdline="$CMDLINE"
-          EOF
-
-          SHA512_DEVINFO=$(sha512sum "$DEV_DIR/deviceinfo" | awk '{print $1}')
-          SHA512_VMLINUZ=$(sha512sum "$KRN_DIR/vmlinuz" | awk '{print $1}')
-
-          cat <<EOF > "$DEV_DIR/APKBUILD"
-          pkgname=device-samsung-a045f
-          pkgver=1
-          pkgrel=0
-          pkgdesc="Samsung Galaxy A04 SM-A045F device package"
-          url="https://github.com/A04-Trees-and-ROMs/android_device_samsung_a04"
-          arch="aarch64"
-          license="MIT"
-          depends="linux-samsung-a045f postmarketos-base"
-          makedepends="devicepkg-dev"
-          source="deviceinfo"
-
-          build() {
-              devicepkg_build "\$startdir" "\$pkgname"
-          }
-
-          package() {
-              devicepkg_package "\$startdir" "\$pkgname"
-          }
-
-          sha512sums="
-          ${SHA512_DEVINFO}  deviceinfo
-          "
-          EOF
-
-          cat <<EOF > "$KRN_DIR/APKBUILD"
-          pkgname=linux-samsung-a045f
-          pkgver=4.19.191
-          pkgrel=0
-          pkgdesc="Prebuilt Clang kernel for Samsung Galaxy A04 SM-A045F"
-          url="https://github.com/A04-Trees-and-ROMs/android_kernel_samsung_a04"
-          arch="aarch64"
-          license="GPL-2.0-only"
-          depends="postmarketos-mkinitfs"
-          _flavor="${FLAVOR}"
-          options="!strip !check !tracedeps pmb:cross-native"
-          source="vmlinuz"
-
-          package() {
-              mkdir -p "\$pkgdir/boot" "\$pkgdir/usr/share/kernel/${FLAVOR}" "\$pkgdir/lib/modules/${KVER}/kernel"
-              printf '%s\n' "${KVER}" > "\$pkgdir/usr/share/kernel/${FLAVOR}/kernel.release"
-              cp "\$srcdir/vmlinuz" "\$pkgdir/boot/vmlinuz-${FLAVOR}"
-              cp "\$srcdir/vmlinuz" "\$pkgdir/boot/vmlinuz-${KVER}"
-              cp "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files"/*.dtb "\$pkgdir/boot/" 2>/dev/null || true
-              cp "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files"/*.dtbo "\$pkgdir/boot/" 2>/dev/null || true
-              if [ -d "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files/lib/modules" ] && [ "\$(ls -A "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files/lib/modules" 2>/dev/null)" ]; then
-                  cp -r "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files/lib/modules"/* "\$pkgdir/lib/modules/" 2>/dev/null || true
-              fi
-              mkdir -p "\$pkgdir/lib/modules/${KVER}"
-              for f in modules.dep modules.dep.bin modules.alias modules.alias.bin modules.symbols modules.symbols.bin; do
-                  if [ -f "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files/lib/modules/${KVER}/\$f" ]; then
-                      cp "/mnt/pmaports/device/testing/linux-samsung-a045f/src_files/lib/modules/${KVER}/\$f" "\$pkgdir/lib/modules/${KVER}/\$f"
-                  else
-                      touch "\$pkgdir/lib/modules/${KVER}/\$f"
-                  fi
-              done
-          }
-
-          sha512sums="
-          ${SHA512_VMLINUZ}  vmlinuz
-          "
-          EOF
-
-      - name: Configure pmbootstrap and build all images
-        run: |
-          mkdir -p "$HOME/.config" "$GITHUB_WORKSPACE/pm_work" "$GITHUB_WORKSPACE/export_out"
-
-          PMAPORTS_DIR="/home/runner/.local/var/pmbootstrap/cache_git/pmaports"
-          PMB_ARGS=(-p "$PMAPORTS_DIR" -w "$GITHUB_WORKSPACE/pm_work")
-
-          dump_log() {
-            echo "=== Rootfs /boot, /usr/share/kernel and /lib/modules check ==="
-            ls -la "$GITHUB_WORKSPACE/pm_work/chroot_rootfs_samsung-a045f/boot" 2>/dev/null || true
-            ls -la "$GITHUB_WORKSPACE/pm_work/chroot_rootfs_samsung-a045f/usr/share/kernel" 2>/dev/null || true
-            ls -la "$GITHUB_WORKSPACE/pm_work/chroot_rootfs_samsung-a045f/lib/modules" 2>/dev/null || true
-            if [ -f "$GITHUB_WORKSPACE/pm_work/log.txt" ]; then
-              echo "=== Lines around ^^^ in log.txt ==="
-              grep -B 15 -A 2 '\^\^\^\^\^' "$GITHUB_WORKSPACE/pm_work/log.txt" | tail -n 80 || tail -n 80 "$GITHUB_WORKSPACE/pm_work/log.txt"
-            fi
-          }
-
-          run_pmb() {
-            if ! pmbootstrap "${PMB_ARGS[@]}" "$@"; then
-              echo "=== pmbootstrap failed: $* ==="
-              dump_log
-              return 1
-            fi
-          }
-
-          yes "" | pmbootstrap "${PMB_ARGS[@]}" init || true
-          run_pmb config device samsung-a045f || true
-          run_pmb config ui "${{ inputs.ui_choice }}" || true
-          run_pmb config hostname a045f || true
-          run_pmb config timezone Asia/Bahrain || true
-
-          run_pmb build --force linux-samsung-a045f
-          run_pmb build --force device-samsung-a045f
-
-          if ! printf "1234\n1234\n" | pmbootstrap "${PMB_ARGS[@]}" install; then
-            echo "=== pmbootstrap install failed ==="
-            dump_log
-            exit 1
-          fi
-
-          run_pmb export --odin "$GITHUB_WORKSPACE/export_out" || run_pmb export "$GITHUB_WORKSPACE/export_out"
-
-          cp -r "$GITHUB_WORKSPACE/kernel_out" "$GITHUB_WORKSPACE/export_out/raw_kernel"
-          find "$GITHUB_WORKSPACE/a04_trees" -maxdepth 4 \( -iname "*dtbo*.img" -o -iname "*vbmeta*.img" \) -exec cp {} "$GITHUB_WORKSPACE/export_out/" \; 2>/dev/null || true
-
-          if [ -d "$GITHUB_WORKSPACE/custom_imgs" ] && [ "$(ls -A "$GITHUB_WORKSPACE/custom_imgs" 2>/dev/null)" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/export_out/custom_imgs"
-            cp -r "$GITHUB_WORKSPACE/custom_imgs"/* "$GITHUB_WORKSPACE/export_out/custom_imgs/" 2>/dev/null || true
-          fi
-
-          ls -lh "$GITHUB_WORKSPACE/export_out"
-
-      - name: Upload all built files
+      - name: Upload TouchDirt artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm-a045f-nura-full-build
-          path: ${{ github.workspace }}/export_out/**
-          retention-days: 7
+          name: sm-a045f-touchdirt-boot
+          path: dist/*
+          retention-days: 14
+
+  build-mainline-mt6765:
+    if: ${{ inputs.target == 'both' || inputs.target == 'mainline' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Halk56855/linux-mt6765 fork
+        uses: actions/checkout@v4
+        with:
+          repository: Halk56855/linux-mt6765
+          ref: master
+          path: kernel_src
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu python3 git curl wget \
+            device-tree-compiler mkbootimg
+
+      - name: Configure Mainline defconfig & fragments
+        run: |
+          cd kernel_src
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
+          FRAGMENTS=""
+          if [ "${{ inputs.enable_virt_config }}" = "true" ] && [ -f arch/arm64/configs/virt.config ]; then
+            FRAGMENTS="$FRAGMENTS arch/arm64/configs/virt.config"
+          fi
+          if [ "${{ inputs.enable_hardening_config }}" = "true" ] && [ -f arch/arm64/configs/hardening.config ]; then
+            FRAGMENTS="$FRAGMENTS arch/arm64/configs/hardening.config"
+          fi
+
+          mkdir -p out
+          if [ -n "$FRAGMENTS" ]; then
+            KCONFIG_CONFIG="$(pwd)/out/.config" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+              ./scripts/kconfig/merge_config.sh -m -O out arch/arm64/configs/defconfig $FRAGMENTS
+            make O=out olddefconfig
+          else
+            make O=out defconfig
+          fi
+
+      - name: Compile Mainline Image.gz & DTBs
+        run: |
+          cd kernel_src
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make O=out -j$(nproc) Image.gz dtbs
+          find out/arch/arm64/boot/dts/mediatek/ -name "*.dtb" | head -n 50 || true
+
+      - name: Package Mainline artifacts & DTB list
+        run: |
+          mkdir -p dist/dtbs
+          cp kernel_src/out/arch/arm64/boot/Image.gz dist/
+          find kernel_src/out/arch/arm64/boot/dts/mediatek/ -name "*.dtb" -exec cp {} dist/dtbs/ \; 2>/dev/null || true
+
+          DTB_FIRST=$(find dist/dtbs -name "*mt6765*.dtb" -o -name "*a04*.dtb" 2>/dev/null | head -n 1 || true)
+          if [ -n "$DTB_FIRST" ]; then
+            cat dist/Image.gz "$DTB_FIRST" > dist/Image.gz-dtb
+            mkbootimg \
+              --kernel dist/Image.gz-dtb \
+              --ramdisk /dev/null \
+              --base 0x40078000 \
+              --pagesize 2048 \
+              --cmdline "console=tty0" \
+              -o dist/boot-mainline-experimental.img
+          fi
+
+          cp kernel_src/out/.config dist/mainline.config.used
+          ls -lh dist/ dist/dtbs/ 2>/dev/null || true
+
+      - name: Upload Mainline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6765-mainline-experimental
+          path: dist/*
+          retention-days: 14
