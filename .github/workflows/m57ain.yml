@@ -1,25 +1,23 @@
-name: Build A045F Kernels (BoardConfig Auto-Read)
+name: Build A045F Linux (Halium/Droidian + Kernel 4.19)
 
 on:
   workflow_dispatch:
     inputs:
-      target:
-        description: "المسار: both أو touchdirt أو mainline"
-        type: choice
+      rootfs_url:
+        description: "رابط مباشر لملف Rootfs (.img أو .img.xz أو .img.gz) لـ ARM64"
         required: true
-        default: "both"
-        options:
-          - both
-          - touchdirt
-          - mainline
       enable_permissive:
-        description: "دمج touchdirt-permissive.config مع TouchDirt؟"
-        type: boolean
-        default: false
-      enable_virt_config:
-        description: "دمج virt.config مع defconfig في Mainline؟"
+        description: "دمج touchdirt-permissive.config مع كيرنل TouchDirt؟"
         type: boolean
         default: true
+      gofile_upload_mode:
+        description: "طريقة الرفع إلى Gofile: individual أو tar"
+        type: choice
+        required: true
+        default: "individual"
+        options:
+          - individual
+          - tar
 
 permissions:
   contents: read
@@ -47,14 +45,12 @@ jobs:
           set -euo pipefail
           BC="device_tree/BoardConfig.mk"
           test -f "$BC"
-          echo "=== BoardConfig.mk boot lines ==="
-          grep -iE "BOARD_KERNEL_BASE|BOARD_KERNEL_PAGESIZE|BOARD_BOOTIMG_HEADER_VERSION|BOARD_KERNEL_CMDLINE" "$BC" || true
 
           extract_val() {
             local key="$1"
             local default_val="$2"
             local val
-            val=$(grep -E "^[[:space:]]*${key}[[:space:]]*:=" "$BC" | tail -n 1 | sed -E 's/^[^:=]*:=[[:space:]]*//; s/#.*$//; s/"//g; s/[[:space:]]*$//' || true)
+            val=$(grep -E "^[[:space:]]*${key}[[:space:]]*(:|=)" "$BC" | tail -n 1 | sed -E 's/^[^:=]*(:=|=)[[:space:]]*//; s/#.*$//; s/"//g; s/[[:space:]]*$//' || true)
             echo "${val:-$default_val}"
           }
 
@@ -68,12 +64,11 @@ jobs:
           echo "board_header=$HEADER" >> "$GITHUB_OUTPUT"
           echo "board_cmdline=$CMDLINE" >> "$GITHUB_OUTPUT"
 
-  build-touchdirt:
+  build-linux-a045f:
     needs: read-boardconfig
-    if: ${{ inputs.target == 'both' || inputs.target == 'touchdirt' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout TouchDirt Kernel & Vendor
+      - name: Checkout TouchDirt Kernel (4.19)
         uses: actions/checkout@v4
         with:
           repository: DaniTheSillyFem/android_kernel_samsung_a04
@@ -83,15 +78,18 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache flex libssl-dev libelf-dev \
-            gcc-aarch64-linux-gnu python3 git mkbootimg
+          sudo apt-get install -y \
+            bc bison build-essential ccache flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu python3 git curl jq xz-utils gzip mkbootimg
 
-      - name: Configure & compile TouchDirt (touchdirt-a04_defconfig)
+      - name: Configure & compile TouchDirt Kernel
         run: |
           set -euo pipefail
           cd kernel_src
-          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
           mkdir -p out
 
           FRAGS=""
@@ -109,15 +107,17 @@ jobs:
 
           make O=out -j$(nproc)
 
-      - name: Package boot-touchdirt.img
+      - name: Package boot-linux.img & fetch Rootfs IMG
         env:
           BOARD_BASE: ${{ needs.read-boardconfig.outputs.board_base }}
           BOARD_PAGESIZE: ${{ needs.read-boardconfig.outputs.board_pagesize }}
           BOARD_HEADER: ${{ needs.read-boardconfig.outputs.board_header }}
           BOARD_CMDLINE: ${{ needs.read-boardconfig.outputs.board_cmdline }}
+          ROOTFS_URL: ${{ inputs.rootfs_url }}
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p img_only output tmp_dl
+
           if [ -f kernel_src/out/arch/arm64/boot/Image.gz-dtb ]; then
             IMG="kernel_src/out/arch/arm64/boot/Image.gz-dtb"
           elif [ -f kernel_src/out/arch/arm64/boot/Image.gz ]; then
@@ -133,79 +133,63 @@ jobs:
             --pagesize "$BOARD_PAGESIZE" \
             --header_version "$BOARD_HEADER" \
             --cmdline "$BOARD_CMDLINE" \
-            -o dist/boot-touchdirt.img
-          ls -lh dist/boot-touchdirt.img
+            -o img_only/boot-linux.img
 
-      - name: Upload TouchDirt artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: sm-a045f-touchdirt-boot
-          path: dist/boot-touchdirt.img
-          retention-days: 14
+          echo "[*] Downloading rootfs..."
+          curl -fL --retry 3 "$ROOTFS_URL" -o tmp_dl/rootfs_pkg
+          case "$ROOTFS_URL" in
+            *.xz)
+              xz -dc tmp_dl/rootfs_pkg > img_only/rootfs.img
+              ;;
+            *.gz)
+              gzip -dc tmp_dl/rootfs_pkg > img_only/rootfs.img
+              ;;
+            *)
+              cp -f tmp_dl/rootfs_pkg img_only/rootfs.img
+              ;;
+          esac
 
-  build-mainline-mt6765:
-    needs: read-boardconfig
-    if: ${{ inputs.target == 'both' || inputs.target == 'mainline' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout MT6765 Mainline
-        uses: actions/checkout@v4
-        with:
-          repository: Linux-Mainline-on-MT6765/linux-mt6765
-          ref: master
-          path: kernel_src
-          fetch-depth: 1
+          ls -lh img_only/
+          tar -cf output/A045F_LINUX_IMG_ONLY.tar -C img_only .
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache flex libssl-dev libelf-dev \
-            gcc-aarch64-linux-gnu python3 git device-tree-compiler mkbootimg
-
-      - name: Configure & compile Mainline Image.gz + DTBs
-        run: |
-          set -euo pipefail
-          cd kernel_src
-          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
-          mkdir -p out
-
-          if [ "${{ inputs.enable_virt_config }}" = "true" ] && [ -f arch/arm64/configs/virt.config ]; then
-            KCONFIG_CONFIG="$(pwd)/out/.config" ./scripts/kconfig/merge_config.sh -m -O out arch/arm64/configs/defconfig arch/arm64/configs/virt.config
-            make O=out olddefconfig
-          else
-            make O=out defconfig
-          fi
-
-          make O=out -j$(nproc) Image.gz dtbs
-
-      - name: Package Mainline DTB artifacts
+      - name: Upload IMG files only to Gofile
         env:
-          BOARD_BASE: ${{ needs.read-boardconfig.outputs.board_base }}
-          BOARD_PAGESIZE: ${{ needs.read-boardconfig.outputs.board_pagesize }}
-          BOARD_HEADER: ${{ needs.read-boardconfig.outputs.board_header }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p dist/dtbs
-          cp kernel_src/out/arch/arm64/boot/Image.gz dist/
-          find kernel_src/out/arch/arm64/boot/dts/mediatek/ -name "*.dtb" -exec cp {} dist/dtbs/ \; 2>/dev/null || true
+          SERVER=$(curl -fsSL https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
+          test -n "$SERVER"
 
-          DTB=$(find dist/dtbs -name "*a04*.dtb" -o -name "*mt6765*.dtb" 2>/dev/null | head -n 1 || true)
-          if [ -n "$DTB" ]; then
-            cat dist/Image.gz "$DTB" > dist/Image.gz-dtb
-            mkbootimg \
-              --kernel dist/Image.gz-dtb \
-              --ramdisk /dev/null \
-              --base "$BOARD_BASE" \
-              --pagesize "$BOARD_PAGESIZE" \
-              --header_version "$BOARD_HEADER" \
-              --cmdline "console=tty0" \
-              -o dist/boot-mainline-experimental.img
+          AUTH_ARGS=()
+          if [ -n "${GOFILE_TOKEN:-}" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
           fi
-          ls -lh dist/ dist/dtbs/ 2>/dev/null || true
 
-      - name: Upload Mainline artifact
+          upload_one() {
+            local f="$1"
+            local resp status page
+            resp=$(curl -fsSL "${AUTH_ARGS[@]}" -F "file=@${f}" "https://${SERVER}.gofile.io/uploadFile")
+            echo "$resp" | jq .
+            status=$(echo "$resp" | jq -r '.status // empty')
+            page=$(echo "$resp" | jq -r '.data.downloadPage // empty')
+            test "$status" = "ok" && test -n "$page"
+            echo "- **$(basename "$f")**: $page" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [ "${{ inputs.gofile_upload_mode }}" = "tar" ]; then
+            upload_one "output/A045F_LINUX_IMG_ONLY.tar"
+          else
+            for img in img_only/*.img; do
+              [ -f "$img" ] || continue
+              upload_one "$img"
+            done
+          fi
+
+      - name: Upload backup artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mt6765-mainline-experimental
-          path: dist/*
-          retention-days: 14
+          name: sm-a045f-linux-img-only
+          path: |
+            img_only/*.img
+            output/A045F_LINUX_IMG_ONLY.tar
+          retention-days: 7
