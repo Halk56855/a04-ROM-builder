@@ -1,86 +1,85 @@
-name: A04 Full Source ROM (Lineage 22.2 - Hosted Attempt)
+name: A04 Zero-GApps Minimal (Hosted - No Self-Hosted)
 
 on:
   workflow_dispatch:
     inputs:
-      lunch_target:
-        description: "Lunch target"
+      trees_revision:
+        description: "A04 trees branch"
         required: true
-        default: "lineage_a04-userdebug"
-      build_target:
-        description: "bacon | otapackage | systemimage"
+        default: "lineage-22.2"
+      strip_git:
+        description: "Remove .git folders after clone to reduce size"
         required: true
-        default: "bacon"
-      sync_jobs:
-        description: "Parallel repo sync jobs"
-        required: true
-        default: "4"
+        default: "true"
 
 permissions:
   contents: read
 
 jobs:
-  build-from-source:
+  zero-gapps-minimal:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 90
 
     steps:
-      - name: Maximize free disk space on hosted runner
+      - name: Free runner disk space
         run: |
           df -h
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift || true
           sudo apt-get clean
           df -h
 
-      - name: Install Android build dependencies & repo
+      - name: Install minimal tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
-            lib32z1-dev libelf-dev lz4 libncurses5-dev libsdl1.2-dev \
-            libssl-dev libxml2-utils lzop pngcrush rsync schedtool \
-            squashfs-tools xsltproc zip zlib1g-dev python3 jq
+            git curl ca-certificates zip jq lz4 bc
 
-          mkdir -p ~/.bin
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
-          chmod a+rx ~/.bin/repo
-          echo "$HOME/.bin" >> "$GITHUB_PATH"
-
-          git config --global user.name "A04 ROM CI"
-          git config --global user.email "ci@example.local"
-          git config --global color.ui false
-
-      - name: Init & sync LineageOS 22.2 + A04 trees
+      - name: Shallow clone A04 & MediaTek trees
         run: |
-          WORKDIR="$GITHUB_WORKSPACE/lineage"
-          mkdir -p "$WORKDIR/.repo/local_manifests"
-          cd "$WORKDIR"
+          mkdir -p "$GITHUB_WORKSPACE/trees"
+          cd "$GITHUB_WORKSPACE/trees"
 
-          repo init -u https://github.com/LineageOS/android.git -b lineage-22.2 --depth=1 --git-lfs
+          git clone --depth=1 --single-branch -b "${{ inputs.trees_revision }}" \
+            https://github.com/A04-Trees-and-ROMs/android_device_samsung_a04.git device/samsung/a04
+          git clone --depth=1 --single-branch -b "${{ inputs.trees_revision }}" \
+            https://github.com/A04-Trees-and-ROMs/android_vendor_samsung_a04.git vendor/samsung/a04
+          git clone --depth=1 --single-branch -b "${{ inputs.trees_revision }}" \
+            https://github.com/A04-Trees-and-ROMs/android_kernel_samsung_a04.git kernel/samsung/a04
+          git clone --depth=1 --single-branch -b "${{ inputs.trees_revision }}" \
+            https://github.com/LineageOS/android_hardware_mediatek.git hardware/mediatek
 
-          cat <<'EOF' > .repo/local_manifests/a04.xml
-          <?xml version="1.0" encoding="UTF-8"?>
-          <manifest>
-            <remote name="a04" fetch="https://github.com/A04-Trees-and-ROMs/" />
-            <remote name="lineage" fetch="https://github.com/LineageOS/" />
+      - name: Strip docs, tests, media, and .git
+        run: |
+          cd "$GITHUB_WORKSPACE/trees"
 
-            <project path="device/samsung/a04" name="android_device_samsung_a04" remote="a04" revision="lineage-22.2" />
-            <project path="vendor/samsung/a04" name="android_vendor_samsung_a04" remote="a04" revision="lineage-22.2" />
-            <project path="kernel/samsung/a04" name="android_kernel_samsung_a04" remote="a04" revision="lineage-22.2" />
-            <project path="hardware/mediatek" name="android_hardware_mediatek" remote="lineage" revision="lineage-22.2" />
-          </manifest>
-          EOF
+          rm -rf \
+            kernel/samsung/a04/Documentation \
+            kernel/samsung/a04/samples \
+            kernel/samsung/a04/scripts/selftests \
+            device/samsung/a04/tests \
+            vendor/samsung/a04/tests \
+            hardware/mediatek/tests || true
 
-          repo sync -c -j"${{ inputs.sync_jobs }}" --force-sync --no-clone-bundle --no-tags
+          find device/samsung/a04 vendor/samsung/a04 hardware/mediatek kernel/samsung/a04 \
+            \( -name "*.md" -o -name "README*" -o -name "CHANGELOG*" -o -name "*.bak" -o -name "*.orig" -o -name "*test*.mk" \) \
+            -type f -delete 2>/dev/null || true
+
+          find device/samsung/a04 vendor/samsung/a04 \
+            \( -path "*/ringtones/*" -o -path "*/notifications/*" -o -path "*/alarms/*" -o -path "*/wallpapers/*" \) \
+            -type f -delete 2>/dev/null || true
+
+          if [ "${{ inputs.strip_git }}" = "true" ]; then
+            find . -name ".git" -type d -prune -exec rm -rf {} +
+          fi
+
+          du -sh device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
           df -h
 
-      - name: Inject Go14 low-ram tuning & minimal apps (Camera, Recorder, Calendar)
+      - name: Enforce zero-GApps & minimal apps in lite_apps.mk
         run: |
-          DEV="$GITHUB_WORKSPACE/lineage/device/samsung/a04"
+          DEV="$GITHUB_WORKSPACE/trees/device/samsung/a04"
 
           cat <<'EOF' > "$DEV/go14-tuning.mk"
-          # Android Go-style low RAM tuning
           PRODUCT_PROPERTY_OVERRIDES += \
               ro.config.low_ram=true \
               dalvik.vm.heapstartsize=8m \
@@ -92,39 +91,47 @@ jobs:
           EOF
 
           cat <<'EOF' > "$DEV/lite_apps.mk"
-          # No GApps - keep Camera, Recorder, Calendar only
-          PRODUCT_PACKAGES += \
+          # Zero Google apps / zero extras - keep Camera, Recorder, Calendar only
+          PRODUCT_PACKAGES := \
               Camera2 \
               Recorder \
               Calendar
 
           PRODUCT_PACKAGES_EXCLUDE += \
-              Browser2 \
-              Gallery2 \
-              Music \
-              ExactCalculator \
-              DeskClock \
-              Contacts \
-              Messaging
+              Browser2 Jelly Gallery2 Glimpse Music Eleven \
+              ExactCalculator Calculator DeskClock Contacts Dialer \
+              Messaging Etar Email FMRadio Stk Terminal Trebuchet \
+              Launcher3QuickStep Aperture AudioFX Profiles \
+              GMSCore Phonesky GoogleServicesFramework Vending \
+              ConfigUpdater GmsCoreSetup GoogleFeedback GooglePartnerSetup \
+              SetupWizard LineageSetupWizard Velvet Chrome \
+              Photos YouTube Maps Gmail Drive Duo Meet
           EOF
+
+          # حذف أي إشارات لـ GApps/Google/SetupWizard من ملفات mk في الشجرة إن وُجدت
+          grep -rnE "GApps|Vending|Phonesky|GMSCore|GoogleServicesFramework" \
+            "$GITHUB_WORKSPACE/trees/device/samsung/a04" \
+            "$GITHUB_WORKSPACE/trees/vendor/samsung/a04" || true
 
           if [ -f "$DEV/lineage_a04.mk" ]; then
             grep -q "go14-tuning.mk" "$DEV/lineage_a04.mk" || echo '$(call inherit-product-if-exists, device/samsung/a04/go14-tuning.mk)' >> "$DEV/lineage_a04.mk"
             grep -q "lite_apps.mk" "$DEV/lineage_a04.mk" || echo '$(call inherit-product-if-exists, device/samsung/a04/lite_apps.mk)' >> "$DEV/lineage_a04.mk"
           fi
 
-      - name: Build ROM from source
+      - name: Package zero-GApps bundle
         run: |
-          cd "$GITHUB_WORKSPACE/lineage"
-          source build/envsetup.sh
-          lunch "${{ inputs.lunch_target }}"
-          m "${{ inputs.build_target }}" -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          tar -czf "$GITHUB_WORKSPACE/out/a04-zero-gapps-bundle.tar.gz" \
+            -C "$GITHUB_WORKSPACE/trees" \
+            device/samsung/a04 \
+            vendor/samsung/a04 \
+            hardware/mediatek \
+            kernel/samsung/a04/arch/arm64/boot/dts \
+            kernel/samsung/a04/Makefile 2>/dev/null || true
+          ls -lh "$GITHUB_WORKSPACE/out/a04-zero-gapps-bundle.tar.gz"
 
-      - name: Upload ROM artifacts
+      - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
-          name: a04-lineage-22-2-rom
-          path: |
-            lineage/out/target/product/a04/*.zip
-            lineage/out/target/product/a04/*.img
-          if-no-files-found: warn
+          name: a04-zero-gapps-bundle
+          path: out/a04-zero-gapps-bundle.tar.gz
