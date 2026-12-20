@@ -1,36 +1,40 @@
-name: Build and Modify Custom A04 ROM
+name: Build A04 ROM (IMG Only + Gofile Upload)
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_mode:
+        description: "طريقة الرفع إلى Gofile: tar (أرشيف img واحد) أو individual (كل img لوحده)"
+        type: choice
+        required: true
+        default: "individual"
+        options:
+          - individual
+          - tar
+      exclude_patterns:
+        description: "أنماط مستبعدة مفصولة بـ | (مثال: vbmeta|prism)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Environment
+      - name: Install required tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git wget curl python3 python3-pip lz4 \
-            openjdk-17-jdk zip unzip tar cpio android-sdk-libsparse-utils
+          sudo apt-get install -y curl jq lz4 tar coreutils findutils
 
-      - name: Download Base Clean ROM
+      - name: Run customization script if present
         run: |
-          echo "Starting base ROM download from SourceForge..."
-          mkdir -p extracted_firmware
-          wget -O firmware.zip "https://downloads.sourceforge.net/project/oneui-unleashed/A04/No-GApps%2520with%2520Samsung%2520Bloatware%2520Debloated/Odin%2520Flashable/V1.1/A04%2520Clean%2520Debloat.zip"
-          
-          echo "Extracting base firmware container..."
-          unzip -q firmware.zip -d extracted_firmware/
-          ls -lah extracted_firmware/
-
-      - name: Run Customization Script
-        run: |
-          mkdir -p tools
+          set -euo pipefail
+          mkdir -p tools work_dir extracted_firmware output
           if [ -f "./tools/mod_script.sh" ]; then
             chmod +x ./tools/mod_script.sh
             ./tools/mod_script.sh
@@ -38,17 +42,106 @@ jobs:
             echo "mod_script.sh missing, skipping script..."
           fi
 
-      - name: Create Odin Package Output
+      - name: Decompress lz4 archives into extracted_firmware
         run: |
-          echo "Packaging extracted firmware into Odin tar..."
-          mkdir -p output
-          # ضغط محتويات extracted_firmware مباشرة لضمان خروج ملف الـ AP بالحجم الحقيقي الكامل
-          tar -cvf output/AP_CUSTOM_A04_ODIN.tar -C extracted_firmware/ .
-          ls -lah output/
+          set -euo pipefail
+          find work_dir extracted_firmware -type f -name "*.lz4" 2>/dev/null | while read -r f; do
+            out="${f%.lz4}"
+            echo "Decompressing: $f -> $out"
+            lz4 -df "$f" "$out" || true
+          done
 
-      - name: Upload Custom ROM Artifact
+      - name: Collect IMG files only (extract inner tar archives if present)
+        id: collect_img
+        run: |
+          set -euo pipefail
+          mkdir -p img_only tmp_extract
+
+          # فك أرشيفات AP.tar / CSC.tar أو أي tar داخل مجلدات العمل لاستخراج .img فقط
+          find extracted_firmware work_dir output -type f -name "*.tar" 2>/dev/null | while read -r archive; do
+            sub="tmp_extract/$(basename "$archive")_$$"
+            mkdir -p "$sub"
+            tar -xf "$archive" -C "$sub" 2>/dev/null || true
+            find "$sub" -type f -name "*.img" -exec cp -f {} img_only/ \;
+          done
+
+          # التقاط ملفات .img المباشرة
+          find extracted_firmware work_dir output -maxdepth 4 -type f -name "*.img" \
+            ! -path "img_only/*" -exec cp -f {} img_only/ \; 2>/dev/null || true
+
+          # استبعاد أنماط اختيارية إن أدخلها المستخدم
+          if [ -n "${{ inputs.exclude_patterns }}" ]; then
+            find img_only -maxdepth 1 -type f -name "*.img" | grep -iE "${{ inputs.exclude_patterns }}" | xargs -r rm -f
+          fi
+
+          # فك ضغط أي .img.lz4 متبقٍ
+          find extracted_firmware work_dir -type f -name "*.img.lz4" 2>/dev/null | while read -r f; do
+            base="$(basename "${f%.lz4}")"
+            lz4 -df "$f" "img_only/$base" || true
+          done
+
+          IMG_COUNT=$(find img_only -maxdepth 1 -type f -name "*.img" | wc -l)
+          echo "IMG_COUNT=$IMG_COUNT" >> "$GITHUB_OUTPUT"
+          echo "Found IMG files: $IMG_COUNT"
+          if [ "$IMG_COUNT" -eq 0 ]; then
+            echo "لم يتم العثور على أي ملف .img بعد الفك."
+            exit 1
+          fi
+          ls -lh img_only/
+
+      - name: Package IMG-only tar (for tar mode & artifact)
+        run: |
+          set -euo pipefail
+          tar -cf output/A04_IMG_ONLY.tar -C img_only .
+          ls -lh output/A04_IMG_ONLY.tar
+
+      - name: Upload IMG files to Gofile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -euo pipefail
+          SERVER=$(curl -fsSL https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
+          if [ -z "$SERVER" ]; then
+            echo "تعذر الحصول على سيرفر من Gofile API."
+            exit 1
+          fi
+          echo "Using Gofile server: $SERVER"
+
+          AUTH_ARGS=()
+          if [ -n "${GOFILE_TOKEN:-}" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
+          fi
+
+          upload_one() {
+            local file_path="$1"
+            echo "Uploading: $(basename "$file_path") ($(du -h "$file_path" | cut -f1))"
+            local resp
+            resp=$(curl -fsSL "${AUTH_ARGS[@]}" -F "file=@${file_path}" "https://${SERVER}.gofile.io/uploadFile")
+            echo "$resp" | jq .
+            local status page
+            status=$(echo "$resp" | jq -r '.status // empty')
+            page=$(echo "$resp" | jq -r '.data.downloadPage // empty')
+            if [ "$status" != "ok" ] || [ -z "$page" ]; then
+              echo "فشل رفع $(basename "$file_path") إلى Gofile."
+              exit 1
+            fi
+            echo "GOFILE_LINK=$(basename "$file_path"): $page" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [ "${{ inputs.upload_mode }}" = "tar" ]; then
+            upload_one "output/A04_IMG_ONLY.tar"
+          else
+            for img in img_only/*.img; do
+              [ -f "$img" ] || continue
+              upload_one "$img"
+            done
+          fi
+
+      - name: Upload IMG-only artifact as backup
         uses: actions/upload-artifact@v4
         with:
-          name: Custom-A04-Lite-ROM
-          path: output/*.tar
-          retention-days: 3
+          name: sm-a045f-img-only
+          path: |
+            img_only/*.img
+            output/A04_IMG_ONLY.tar
+          retention-days: 7
