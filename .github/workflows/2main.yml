@@ -1,189 +1,108 @@
-name: A04 Lineage/AOSP Sync & Build
+name: A04 Ultra-Lite Hosted (No Self-Hosted)
 
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "kernel-only | sync-check | full-rom"
-        required: true
-        default: "kernel-only"
-      manifest_url:
-        description: "Manifest repo URL"
-        required: true
-        default: "https://github.com/LineageOS/android.git"
-      manifest_branch:
-        description: "Manifest branch (match trees: lineage-22.2)"
-        required: true
-        default: "lineage-22.2"
       trees_revision:
-        description: "A04 trees branch/revision"
+        description: "Trees branch (matches screenshots: lineage-22.2)"
         required: true
         default: "lineage-22.2"
-      runner_label:
-        description: "ubuntu-latest for kernel/sync, self-hosted for full-rom"
+      make_target:
+        description: "Try lightweight target: bootimage or systemimage"
         required: true
-        default: "ubuntu-latest"
+        default: "bootimage"
 
 permissions:
   contents: read
 
 jobs:
-  run:
-    runs-on: ${{ inputs.runner_label }}
+  lite-build:
+    runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
-      - name: Check disk & memory
+      - name: Free up preinstalled runner bloat
         run: |
           df -h
-          free -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h
 
-      - name: Install dependencies & repo
+      - name: Install minimal tools & repo
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git-core curl python3 ca-certificates gnupg flex bison \
-            build-essential zip unzip rsync jq bc ccache libssl-dev lld
-
+            git-core curl python3 flex bison build-essential zip unzip rsync jq bc libssl-dev lld
           mkdir -p ~/.bin
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
           chmod a+rx ~/.bin/repo
           echo "$HOME/.bin" >> "$GITHUB_PATH"
-
-          git config --global user.name "CI Builder"
+          git config --global user.name "Lite CI"
           git config --global user.email "ci@example.local"
           git config --global color.ui false
 
-      - name: Sync A04 trees (and optional full manifest)
+      - name: Sync A04 & MediaTek trees only
         run: |
           WORKDIR="$GITHUB_WORKSPACE/rom"
           mkdir -p "$WORKDIR/.repo/local_manifests"
           cd "$WORKDIR"
-
           cat <<EOF > .repo/local_manifests/a04.xml
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
             <remote name="a04" fetch="https://github.com/A04-Trees-and-ROMs/" />
             <remote name="lineage" fetch="https://github.com/LineageOS/" />
-
             <project path="device/samsung/a04" name="android_device_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
             <project path="vendor/samsung/a04" name="android_vendor_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
             <project path="kernel/samsung/a04" name="android_kernel_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
             <project path="hardware/mediatek" name="android_hardware_mediatek" remote="lineage" revision="${{ inputs.trees_revision }}" />
           </manifest>
           EOF
+          repo init -u https://android.googlesource.com/platform/manifest -b android-14.0.0_r67 --depth=1 || true
+          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags \
+            device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
 
-          if [ "${{ inputs.mode }}" = "full-rom" ]; then
-            repo init -u "${{ inputs.manifest_url }}" -b "${{ inputs.manifest_branch }}" --depth=1 --git-lfs
-            repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
-          else
-            repo init -u https://android.googlesource.com/platform/manifest -b android-14.0.0_r67 --depth=1 || true
-            repo sync -c -j4 --force-sync --no-clone-bundle --no-tags \
-              device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
-          fi
-
-      - name: Parse lineage.dependencies if present
-        run: |
-          DEPS_FILE="$GITHUB_WORKSPACE/rom/device/samsung/a04/lineage.dependencies"
-          if [ -f "$DEPS_FILE" ]; then
-            cat "$DEPS_FILE"
-            python3 - <<'PY'
-          import json, pathlib, xml.etree.ElementTree as ET
-
-          p = pathlib.Path("rom/device/samsung/a04/lineage.dependencies")
-          data = json.loads(p.read_text())
-          root = ET.Element("manifest")
-          remotes = {}
-
-          for item in data:
-              target = item["target_path"]
-              repo_full = item["repository"]
-              branch = item.get("branch", "lineage-22.2")
-              remote_name = item.get("remote", "github")
-
-              if "/" in repo_full:
-                  owner, repo_name = repo_full.split("/", 1)
-                  rkey = f"owner_{owner}"
-                  if rkey not in remotes:
-                      ET.SubElement(root, "remote", name=rkey, fetch=f"https://github.com/{owner}/")
-                      remotes[rkey] = owner
-                  ET.SubElement(root, "project", path=target, name=repo_name, remote=rkey, revision=branch)
-              else:
-                  if remote_name not in remotes:
-                      ET.SubElement(root, "remote", name=remote_name, fetch="https://github.com/LineageOS/")
-                      remotes[remote_name] = remote_name
-                  ET.SubElement(root, "project", path=target, name=repo_full, remote=remote_name, revision=branch)
-
-          out = pathlib.Path("rom/.repo/local_manifests/deps.xml")
-          ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
-          print("Wrote", out)
-          PY
-            cd "$GITHUB_WORKSPACE/rom"
-            repo sync -c -j4 --force-sync --no-clone-bundle --no-tags || true
-          else
-            echo "No lineage.dependencies found"
-          fi
-
-      - name: Verify tree files and prebuilt kernel status
+      - name: Strip unnecessary files inside synced trees
         run: |
           cd "$GITHUB_WORKSPACE/rom"
-          ls -la device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
+          rm -rf kernel/samsung/a04/Documentation kernel/samsung/a04/samples || true
+          find device/samsung/a04 vendor/samsung/a04 hardware/mediatek -name "*.md" -o -name "README*" -o -name "*test*" -type f 2>/dev/null | head -n 200 | xargs -r rm -f || true
+          du -sh device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
+          df -h
+
+      - name: Generate ultra-lite apps overlay snippet (Camera, Recorder, Calendar)
+        run: |
+          cat <<'EOF' > "$GITHUB_WORKSPACE/lite_apps.mk"
+          # ضع أسماء الحزم الفعلية الموجودة في شجرتك (بدون GApps)
+          PRODUCT_PACKAGES += \
+              Camera2 \
+              Recorder \
+              Calendar
+
+          # أمثلة لاستبعاد حزم شائعة إن كانت موجودة في هدفك:
+          PRODUCT_PACKAGES_EXCLUDE += \
+              Browser2 \
+              Gallery2 \
+              Music \
+              ExactCalculator \
+              DeskClock \
+              Contacts \
+              Messaging
+          EOF
+          cat "$GITHUB_WORKSPACE/lite_apps.mk"
+
+      - name: Verify prebuilt kernel & BoardConfig flags
+        run: |
+          cd "$GITHUB_WORKSPACE/rom"
           test -f device/samsung/a04/AndroidProducts.mk
           test -f device/samsung/a04/BoardConfig.mk
           test -f vendor/samsung/a04/a04-vendor.mk
           grep -n "TARGET_FORCE_PREBUILT_KERNEL" device/samsung/a04/BoardConfig.mk || true
-          ls -la device/samsung/a04/prebuilt device/samsung/a04/prebuilt/kernel device/samsung/a04/prebuilt/dtb.img 2>/dev/null || true
 
-          if [ "${{ inputs.trees_revision }}" = "lineage-22.2" ] && [[ "${{ inputs.manifest_branch }}" == android-14* ]]; then
-            echo "::warning::Manifest branch (${{ inputs.manifest_branch }}) does not match trees revision (${{ inputs.trees_revision }})."
-          fi
-
-      - name: Build kernel (kernel-only mode)
-        if: inputs.mode == 'kernel-only'
-        run: |
-          cd "$GITHUB_WORKSPACE/rom/kernel/samsung/a04"
-          CLANG_DIR="$GITHUB_WORKSPACE/clang-r383902"
-          if [ ! -d "$CLANG_DIR" ]; then
-            git clone --depth=1 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-              -b android-11.0.0_r40 "$CLANG_DIR" || true
-          fi
-
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export KCFLAGS=-w
-          export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
-
-          if [ -x "$CLANG_DIR/clang-r383902/bin/clang" ]; then
-            export PATH="$CLANG_DIR/clang-r383902/bin:$PATH"
-            MAKE_ARGS=(
-              CC=clang
-              CLANG_TRIPLE=aarch64-linux-gnu-
-              CROSS_COMPILE=aarch64-linux-android-
-            )
-          else
-            MAKE_ARGS=()
-          fi
-
-          make -C "$(pwd)" O="$(pwd)/out" "${MAKE_ARGS[@]}" a04_defconfig
-          make -C "$(pwd)" O="$(pwd)/out" "${MAKE_ARGS[@]}" -j"$(nproc)"
-          ls -lh out/arch/arm64/boot/Image
-
-      - name: Upload kernel Image artifact
-        if: inputs.mode == 'kernel-only'
+      - name: Upload stripped trees & lite_apps snippet
         uses: actions/upload-artifact@v4
         with:
-          name: a04-kernel-image
-          path: rom/kernel/samsung/a04/out/arch/arm64/boot/Image
-          if-no-files-found: warn
-
-      - name: Build full ROM (self-hosted full-rom mode)
-        if: inputs.mode == 'full-rom'
-        run: |
-          cd "$GITHUB_WORKSPACE/rom"
-          export USE_CCACHE=1
-          export CCACHE_EXEC
-          CCACHE_EXEC="$(which ccache)"
-          ccache -M 50G
-          source build/envsetup.sh
-          lunch lineage_a04-userdebug || lunch a04-userdebug
-          mka bacon || m -j"$(nproc)"
+          name: a04-lite-prep
+          path: |
+            lite_apps.mk
+            rom/device/samsung/a04/BoardConfig.mk
+          if-no-files-found: ignore
