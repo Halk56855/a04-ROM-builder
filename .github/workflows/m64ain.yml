@@ -1,10 +1,14 @@
-name: Build A04 ROM (IMG Only + Gofile Upload)
+name: Build A045F ROM (IMG Only + Gofile Upload)
 
 on:
   workflow_dispatch:
     inputs:
+      firmware_url:
+        description: "رابط مباشر لملف AP/Firmware (.tar, .tar.md5, .zip, .lz4) - اتركه فارغاً لاستخدام ملفات المستودع"
+        required: false
+        default: ""
       upload_mode:
-        description: "طريقة الرفع إلى Gofile: tar (أرشيف img واحد) أو individual (كل img لوحده)"
+        description: "طريقة الرفع إلى Gofile: individual (كل img لوحده) أو tar (أرشيف واحد)"
         type: choice
         required: true
         default: "individual"
@@ -29,67 +33,90 @@ jobs:
       - name: Install required tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl jq lz4 tar coreutils findutils
+          sudo apt-get install -y curl jq lz4 tar unzip coreutils findutils
 
-      - name: Run customization script if present
+      - name: Prepare workspace & download firmware if URL provided
         run: |
           set -euo pipefail
-          mkdir -p tools work_dir extracted_firmware output
+          mkdir -p firmware work_dir extracted_firmware output tools
+
+          if [ -n "${{ inputs.firmware_url }}" ]; then
+            echo "[*] Downloading firmware from URL..."
+            curl -fL --retry 3 "${{ inputs.firmware_url }}" -o firmware/firmware_input.bin
+            file firmware/firmware_input.bin || true
+          fi
+
+          echo "[*] Listing workspace files (depth 3):"
+          find . -maxdepth 3 -type f ! -path "./.git/*" | sort || true
+
+      - name: Run customization script safely
+        run: |
+          set -euo pipefail
           if [ -f "./tools/mod_script.sh" ]; then
             chmod +x ./tools/mod_script.sh
             ./tools/mod_script.sh
           else
-            echo "mod_script.sh missing, skipping script..."
+            echo "ERROR: ./tools/mod_script.sh is missing."
+            exit 1
           fi
 
       - name: Decompress lz4 archives into extracted_firmware
         run: |
           set -euo pipefail
-          find work_dir extracted_firmware -type f -name "*.lz4" 2>/dev/null | while read -r f; do
-            out="${f%.lz4}"
-            echo "Decompressing: $f -> $out"
-            lz4 -df "$f" "$out" || true
+          shopt -s nullglob globstar
+          for f in work_dir/**/*.lz4 extracted_firmware/**/*.lz4 firmware/**/*.lz4; do
+            [ -f "$f" ] || continue
+            base="$(basename "${f%.lz4}")"
+            echo "Decompressing: $f -> extracted_firmware/$base"
+            lz4 -df "$f" "extracted_firmware/$base"
           done
 
-      - name: Collect IMG files only (extract inner tar archives if present)
+      - name: Collect IMG files only (extract inner tar/zip if present)
         id: collect_img
         run: |
           set -euo pipefail
           mkdir -p img_only tmp_extract
 
-          # فك أرشيفات AP.tar / CSC.tar أو أي tar داخل مجلدات العمل لاستخراج .img فقط
-          find extracted_firmware work_dir output -type f -name "*.tar" 2>/dev/null | while read -r archive; do
-            sub="tmp_extract/$(basename "$archive")_$$"
+          # فك أرشيفات tar / tar.md5 / zip إن وُجدت لاستخراج .img فقط
+          while IFS= read -r -d '' archive; do
+            sub="tmp_extract/$(basename "$archive")_$$_$RANDOM"
             mkdir -p "$sub"
-            tar -xf "$archive" -C "$sub" 2>/dev/null || true
+            case "$archive" in
+              *.zip)
+                unzip -qo "$archive" -d "$sub" || true
+                ;;
+              *.tar|*.tar.md5)
+                tar -xf "$archive" -C "$sub" || true
+                ;;
+            esac
             find "$sub" -type f -name "*.img" -exec cp -f {} img_only/ \;
-          done
+          done < <(find firmware work_dir extracted_firmware output -type f \( -name "*.tar" -o -name "*.tar.md5" -o -name "*.zip" \) -print0 2>/dev/null || true)
 
           # التقاط ملفات .img المباشرة
-          find extracted_firmware work_dir output -maxdepth 4 -type f -name "*.img" \
+          find firmware work_dir extracted_firmware output -maxdepth 5 -type f -name "*.img" \
             ! -path "img_only/*" -exec cp -f {} img_only/ \; 2>/dev/null || true
 
-          # استبعاد أنماط اختيارية إن أدخلها المستخدم
+          # فك أي .img.lz4 متبقٍ
+          while IFS= read -r -d '' lz; do
+            base="$(basename "${lz%.lz4}")"
+            lz4 -df "$lz" "img_only/$base" || true
+          done < <(find firmware work_dir extracted_firmware -type f -name "*.img.lz4" -print0 2>/dev/null || true)
+
+          # استبعاد أنماط اختيارية
           if [ -n "${{ inputs.exclude_patterns }}" ]; then
             find img_only -maxdepth 1 -type f -name "*.img" | grep -iE "${{ inputs.exclude_patterns }}" | xargs -r rm -f
           fi
-
-          # فك ضغط أي .img.lz4 متبقٍ
-          find extracted_firmware work_dir -type f -name "*.img.lz4" 2>/dev/null | while read -r f; do
-            base="$(basename "${f%.lz4}")"
-            lz4 -df "$f" "img_only/$base" || true
-          done
 
           IMG_COUNT=$(find img_only -maxdepth 1 -type f -name "*.img" | wc -l)
           echo "IMG_COUNT=$IMG_COUNT" >> "$GITHUB_OUTPUT"
           echo "Found IMG files: $IMG_COUNT"
           if [ "$IMG_COUNT" -eq 0 ]; then
-            echo "لم يتم العثور على أي ملف .img بعد الفك."
+            echo "ERROR: No .img files found after extraction."
             exit 1
           fi
           ls -lh img_only/
 
-      - name: Package IMG-only tar (for tar mode & artifact)
+      - name: Package IMG-only tar (for tar mode & backup artifact)
         run: |
           set -euo pipefail
           tar -cf output/A04_IMG_ONLY.tar -C img_only .
@@ -102,7 +129,7 @@ jobs:
           set -euo pipefail
           SERVER=$(curl -fsSL https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
           if [ -z "$SERVER" ]; then
-            echo "تعذر الحصول على سيرفر من Gofile API."
+            echo "ERROR: Could not fetch Gofile server."
             exit 1
           fi
           echo "Using Gofile server: $SERVER"
@@ -122,10 +149,10 @@ jobs:
             status=$(echo "$resp" | jq -r '.status // empty')
             page=$(echo "$resp" | jq -r '.data.downloadPage // empty')
             if [ "$status" != "ok" ] || [ -z "$page" ]; then
-              echo "فشل رفع $(basename "$file_path") إلى Gofile."
+              echo "ERROR: Gofile upload failed for $(basename "$file_path")."
               exit 1
             fi
-            echo "GOFILE_LINK=$(basename "$file_path"): $page" >> "$GITHUB_STEP_SUMMARY"
+            echo "- **$(basename "$file_path")**: $page" >> "$GITHUB_STEP_SUMMARY"
           }
 
           if [ "${{ inputs.upload_mode }}" = "tar" ]; then
