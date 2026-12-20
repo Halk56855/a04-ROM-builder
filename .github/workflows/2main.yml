@@ -1,90 +1,86 @@
-name: A04 Go14-Lite (Hosted Only - No Self-Hosted)
+name: A04 Full Source ROM (Lineage 22.2 - Hosted Attempt)
 
 on:
   workflow_dispatch:
     inputs:
-      trees_revision:
-        description: "A04 trees branch (matches screenshots: lineage-22.2)"
+      lunch_target:
+        description: "Lunch target"
         required: true
-        default: "lineage-22.2"
+        default: "lineage_a04-userdebug"
+      build_target:
+        description: "bacon | otapackage | systemimage"
+        required: true
+        default: "bacon"
       sync_jobs:
         description: "Parallel repo sync jobs"
         required: true
         default: "4"
-      build_kernel:
-        description: "true to compile kernel Image, false for sync/prep only"
-        required: true
-        default: "true"
 
 permissions:
   contents: read
 
 jobs:
-  a04-go14-lite:
+  build-from-source:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
-      - name: Free up runner disk space
+      - name: Maximize free disk space on hosted runner
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift || true
           sudo apt-get clean
           df -h
 
-      - name: Install minimal dependencies & repo
+      - name: Install Android build dependencies & repo
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git-core curl python3 ca-certificates gnupg flex bison \
-            build-essential zip unzip rsync jq bc libssl-dev lld
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev python3 jq
 
           mkdir -p ~/.bin
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
           chmod a+rx ~/.bin/repo
           echo "$HOME/.bin" >> "$GITHUB_PATH"
 
-          git config --global user.name "Go14 Lite CI"
+          git config --global user.name "A04 ROM CI"
           git config --global user.email "ci@example.local"
           git config --global color.ui false
 
-      - name: Sync A04 trees & hardware/mediatek
+      - name: Init & sync LineageOS 22.2 + A04 trees
         run: |
-          WORKDIR="$GITHUB_WORKSPACE/rom"
+          WORKDIR="$GITHUB_WORKSPACE/lineage"
           mkdir -p "$WORKDIR/.repo/local_manifests"
           cd "$WORKDIR"
 
-          cat <<EOF > .repo/local_manifests/a04.xml
+          repo init -u https://github.com/LineageOS/android.git -b lineage-22.2 --depth=1 --git-lfs
+
+          cat <<'EOF' > .repo/local_manifests/a04.xml
           <?xml version="1.0" encoding="UTF-8"?>
           <manifest>
             <remote name="a04" fetch="https://github.com/A04-Trees-and-ROMs/" />
             <remote name="lineage" fetch="https://github.com/LineageOS/" />
 
-            <project path="device/samsung/a04" name="android_device_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
-            <project path="vendor/samsung/a04" name="android_vendor_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
-            <project path="kernel/samsung/a04" name="android_kernel_samsung_a04" remote="a04" revision="${{ inputs.trees_revision }}" />
-            <project path="hardware/mediatek" name="android_hardware_mediatek" remote="lineage" revision="${{ inputs.trees_revision }}" />
+            <project path="device/samsung/a04" name="android_device_samsung_a04" remote="a04" revision="lineage-22.2" />
+            <project path="vendor/samsung/a04" name="android_vendor_samsung_a04" remote="a04" revision="lineage-22.2" />
+            <project path="kernel/samsung/a04" name="android_kernel_samsung_a04" remote="a04" revision="lineage-22.2" />
+            <project path="hardware/mediatek" name="android_hardware_mediatek" remote="lineage" revision="lineage-22.2" />
           </manifest>
           EOF
 
-          repo init -u https://android.googlesource.com/platform/manifest -b android-14.0.0_r67 --depth=1 || true
-          repo sync -c -j"${{ inputs.sync_jobs }}" --force-sync --no-clone-bundle --no-tags \
-            device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
-
-      - name: Strip unnecessary files
-        run: |
-          cd "$GITHUB_WORKSPACE/rom"
-          rm -rf kernel/samsung/a04/Documentation kernel/samsung/a04/samples || true
-          find device/samsung/a04 vendor/samsung/a04 hardware/mediatek \
-            \( -name "*.md" -o -name "README*" -o -name "*test*" \) -type f 2>/dev/null \
-            | head -n 200 | xargs -r rm -f || true
-          du -sh device/samsung/a04 vendor/samsung/a04 kernel/samsung/a04 hardware/mediatek
+          repo sync -c -j"${{ inputs.sync_jobs }}" --force-sync --no-clone-bundle --no-tags
           df -h
 
-      - name: Generate Go14 low-ram & lite apps configs
+      - name: Inject Go14 low-ram tuning & minimal apps (Camera, Recorder, Calendar)
         run: |
-          cat <<'EOF' > "$GITHUB_WORKSPACE/go14-tuning.mk"
-          # Android Go-style low RAM tuning (verify compatibility before flashing)
+          DEV="$GITHUB_WORKSPACE/lineage/device/samsung/a04"
+
+          cat <<'EOF' > "$DEV/go14-tuning.mk"
+          # Android Go-style low RAM tuning
           PRODUCT_PROPERTY_OVERRIDES += \
               ro.config.low_ram=true \
               dalvik.vm.heapstartsize=8m \
@@ -95,7 +91,7 @@ jobs:
               dalvik.vm.heapmaxfree=2m
           EOF
 
-          cat <<'EOF' > "$GITHUB_WORKSPACE/lite_apps.mk"
+          cat <<'EOF' > "$DEV/lite_apps.mk"
           # No GApps - keep Camera, Recorder, Calendar only
           PRODUCT_PACKAGES += \
               Camera2 \
@@ -112,56 +108,23 @@ jobs:
               Messaging
           EOF
 
-          cp "$GITHUB_WORKSPACE/go14-tuning.mk" "$GITHUB_WORKSPACE/rom/device/samsung/a04/go14-tuning.mk"
-          cp "$GITHUB_WORKSPACE/lite_apps.mk" "$GITHUB_WORKSPACE/rom/device/samsung/a04/lite_apps.mk"
-          ls -la "$GITHUB_WORKSPACE/rom/device/samsung/a04/"*.mk
-
-      - name: Verify BoardConfig & prebuilt kernel status
-        run: |
-          cd "$GITHUB_WORKSPACE/rom"
-          test -f device/samsung/a04/AndroidProducts.mk
-          test -f device/samsung/a04/BoardConfig.mk
-          test -f vendor/samsung/a04/a04-vendor.mk
-          grep -n "TARGET_FORCE_PREBUILT_KERNEL\|TARGET_KERNEL_CONFIG\|BOARD_BOOT_HEADER_VERSION" device/samsung/a04/BoardConfig.mk || true
-          ls -la device/samsung/a04/prebuilts device/samsung/a04/prebuilts/kernel device/samsung/a04/prebuilts/dtb.img 2>/dev/null || true
-
-      - name: Build kernel Image (a04_defconfig)
-        if: inputs.build_kernel == 'true'
-        run: |
-          cd "$GITHUB_WORKSPACE/rom/kernel/samsung/a04"
-          CLANG_DIR="$GITHUB_WORKSPACE/clang-r383902"
-          if [ ! -d "$CLANG_DIR" ]; then
-            git clone --depth=1 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-              -b android-11.0.0_r40 "$CLANG_DIR" || true
+          if [ -f "$DEV/lineage_a04.mk" ]; then
+            grep -q "go14-tuning.mk" "$DEV/lineage_a04.mk" || echo '$(call inherit-product-if-exists, device/samsung/a04/go14-tuning.mk)' >> "$DEV/lineage_a04.mk"
+            grep -q "lite_apps.mk" "$DEV/lineage_a04.mk" || echo '$(call inherit-product-if-exists, device/samsung/a04/lite_apps.mk)' >> "$DEV/lineage_a04.mk"
           fi
 
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export KCFLAGS=-w
-          export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
+      - name: Build ROM from source
+        run: |
+          cd "$GITHUB_WORKSPACE/lineage"
+          source build/envsetup.sh
+          lunch "${{ inputs.lunch_target }}"
+          m "${{ inputs.build_target }}" -j"$(nproc)"
 
-          if [ -x "$CLANG_DIR/clang-r383902/bin/clang" ]; then
-            export PATH="$CLANG_DIR/clang-r383902/bin:$PATH"
-            MAKE_ARGS=(
-              CC=clang
-              CLANG_TRIPLE=aarch64-linux-gnu-
-              CROSS_COMPILE=aarch64-linux-android-
-            )
-          else
-            MAKE_ARGS=()
-          fi
-
-          make -C "$(pwd)" O="$(pwd)/out" "${MAKE_ARGS[@]}" a04_defconfig
-          make -C "$(pwd)" O="$(pwd)/out" "${MAKE_ARGS[@]}" -j"$(nproc)"
-          ls -lh out/arch/arm64/boot/Image
-
-      - name: Upload kernel Image & Go14-Lite configs
+      - name: Upload ROM artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: a04-go14-lite-artifacts
+          name: a04-lineage-22-2-rom
           path: |
-            go14-tuning.mk
-            lite_apps.mk
-            rom/kernel/samsung/a04/out/arch/arm64/boot/Image
-            rom/device/samsung/a04/BoardConfig.mk
+            lineage/out/target/product/a04/*.zip
+            lineage/out/target/product/a04/*.img
           if-no-files-found: warn
