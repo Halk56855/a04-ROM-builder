@@ -8,9 +8,9 @@ on:
         required: true
         default: "https://yer.dl.sourceforge.net/project/andyyan-gsi/lineage-18.x/lineage-18.1-20240121-UNOFFICIAL-arm64_bgS.img.xz?viasf=1&fid=df21fbe6e45c4fc3&e=1798268184&st=eLX2fD_GeRgTx1Dp9PtnDA"
       extra_mb:
-        description: "Extra free space to add to system.img (MB) - keep >= 1024 for unshare_blocks"
+        description: "Extra free space to add to system.img (MB) - use >= 1536 for overlays + TrebleApp"
         required: true
-        default: "1024"
+        default: "1536"
       upload_gofile:
         description: "Upload patched image to Gofile.io"
         type: boolean
@@ -117,40 +117,45 @@ jobs:
             exit 1
           fi
 
-          # 1) Create target directories inside system
           sudo mkdir -p \
             work/mnt/system/product/overlay \
             work/mnt/system/vendor_overlay \
             work/mnt/system/priv-app \
             work/mnt/system/etc/vintf
 
-          # 2) Copy overlay APKs (phh + doze) into system/product/overlay and mirror to vendor_overlay staging
+          echo "=== Free space BEFORE copy ==="
+          df -h work/mnt
+
+          # 1) Copy overlay APKs without overwriting duplicates
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
               echo "=== Copying overlays from $repo ==="
-              find "work/repos/$repo" -name "*.apk" -exec sudo cp -f {} work/mnt/system/product/overlay/ \;
-              find "work/repos/$repo" \( -name "*.apk" -o -name "*.xml" \) -exec cp -f {} work/vendor_pack/ \; || true
+              find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -exec sudo cp -n {} work/mnt/system/product/overlay/ \; || true
+              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" \) -exec cp -n {} work/vendor_pack/ \; || true
             fi
           done
 
-          # 3) Copy vendor_hardware_overlay files/configs into vendor_overlay staging & system/vendor_overlay
+          # 2) Copy only overlay/xml/prop files into vendor_overlay (skip .git)
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
-              sudo cp -rn "work/repos/$repo"/* work/mnt/system/vendor_overlay/ 2>/dev/null || true
+              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" -o -name "*.prop" \) -exec sudo cp -n {} work/mnt/system/vendor_overlay/ \; || true
             fi
           done
 
-          # 4) Copy any prebuilt APKs from treble_app repos if present
+          # 3) Copy TrebleApp once (skip duplicate copies)
           for repo in treble_app_fork treble_app-doze; do
             if [ -d "work/repos/$repo" ]; then
-              find "work/repos/$repo" -name "*.apk" -exec sudo cp -f {} work/mnt/system/priv-app/ \;
+              find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -exec sudo cp -n {} work/mnt/system/priv-app/ \; || true
             fi
           done
 
-          # 5) Check rw-system.sh hook location
+          echo "=== Free space AFTER copy ==="
+          df -h work/mnt
+
+          # 4) Check rw-system.sh hook location
           ls -la work/mnt/system/bin/rw-system.sh || true
 
-          # 6) Merge gsi-fix-lags system.prop into build.prop safely
+          # 5) Merge gsi-fix-lags system.prop into build.prop safely
           LAG_PROP="work/repos/gsi-fix-lags/GSI Lags Fix Low device/system.prop"
           BUILD_PROP="work/mnt/system/build.prop"
           if [ -f "$LAG_PROP" ] && [ -f "$BUILD_PROP" ]; then
@@ -165,10 +170,12 @@ jobs:
             echo "WARNING: Could not find LAG_PROP or BUILD_PROP for merging."
           fi
 
-          # 7) Fix permissions inside overlay/vendor_overlay folders
+          # 6) Fix permissions and list copied APKs
           sudo chmod -R a+rX work/mnt/system/product/overlay work/mnt/system/vendor_overlay work/mnt/system/priv-app || true
+          echo "=== Copied priv-app APKs ==="
+          ls -lh work/mnt/system/priv-app/ || true
 
-          # 8) Package vendor_pack tar for separate inspection/flashing reference
+          # 7) Package vendor_pack tar for separate inspection/flashing reference
           tar -cf work/out/a04-vendor-overlays-pack.tar -C work/vendor_pack . || true
 
           sudo umount work/mnt
