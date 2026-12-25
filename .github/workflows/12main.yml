@@ -11,6 +11,10 @@ on:
         description: "Extra free space to add to system.img (MB) - keep >= 1024 for unshare_blocks"
         required: true
         default: "1024"
+      upload_gofile:
+        description: "Upload patched image to Gofile.io"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -75,19 +79,13 @@ jobs:
           echo "=== Filesystem features BEFORE ==="
           tune2fs -l work/system_raw.img | grep -i "Filesystem features" || true
 
-          # 1) Expand the image file FIRST so there is free space for unsharing blocks
           CURRENT_MB=$(($(stat -c%s work/system_raw.img) / 1024 / 1024))
           TARGET_MB=$((CURRENT_MB + ${{ inputs.extra_mb }}))
           echo "Resizing from ${CURRENT_MB}MB to ${TARGET_MB}MB..."
           truncate -s "${TARGET_MB}M" work/system_raw.img
 
-          # 2) Expand filesystem to use the new space
           resize2fs -f work/system_raw.img
-
-          # 3) NOW remove shared_blocks (with plenty of free space available)
           e2fsck -fy -E unshare_blocks work/system_raw.img || true
-
-          # 4) Final check & trim check
           e2fsck -fy work/system_raw.img || true
 
           echo "=== Filesystem features AFTER ==="
@@ -113,33 +111,77 @@ jobs:
 
           sudo mkdir -p work/mnt/system/product/overlay work/mnt/system/priv-app
 
-          # Copy overlay APKs (prioritizing doze_overlay for Samsung/MediaTek fixes if present)
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
               find "work/repos/$repo" -name "*.apk" -exec sudo cp -f {} work/mnt/system/product/overlay/ \;
             fi
           done
 
-          # List any scripts/props found in gsi-fix-lags for review
           if [ -d "work/repos/gsi-fix-lags" ]; then
             echo "=== gsi-fix-lags files ==="
             find "work/repos/gsi-fix-lags" -maxdepth 3 -type f
           fi
 
-          # Check rw-system.sh hook location
           ls -la work/mnt/system/bin/rw-system.sh || true
 
           sudo umount work/mnt
 
       - name: Repack sparse system image and compress
         run: |
-          # Shrink slightly to remove unnecessary trailing empty space before sparse conversion
           resize2fs -M work/system_raw.img || true
           e2fsck -fy work/system_raw.img || true
 
           img2simg work/system_raw.img work/out/system-a04-patched.img
           xz -T0 -9 -k work/out/system-a04-patched.img
           sha256sum work/out/system-a04-patched.img* > work/out/SHA256SUMS.txt
+
+      - name: Upload patched GSI to Gofile
+        if: inputs.upload_gofile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -e
+          OUT_LINKS="work/out/gofile-links.txt"
+          : > "$OUT_LINKS"
+
+          upload_one() {
+            local file="$1"
+            local endpoint="https://upload.gofile.io/uploadfile"
+            local resp=""
+
+            if [ -n "$GOFILE_TOKEN" ]; then
+              resp=$(curl -sS --fail-with-body -F "file=@${file}" -F "token=${GOFILE_TOKEN}" "$endpoint" || true)
+            else
+              resp=$(curl -sS --fail-with-body -F "file=@${file}" "$endpoint" || true)
+            fi
+
+            if [ -z "$resp" ] || ! echo "$resp" | jq -e '.status == "ok"' >/dev/null 2>&1; then
+              local srv
+              srv=$(curl -sS "https://api.gofile.io/getServer" | jq -r '.data.server // empty' || true)
+              if [ -n "$srv" ]; then
+                if [ -n "$GOFILE_TOKEN" ]; then
+                  resp=$(curl -sS --fail-with-body -F "file=@${file}" -F "token=${GOFILE_TOKEN}" "https://${srv}.gofile.io/uploadFile" || true)
+                else
+                  resp=$(curl -sS --fail-with-body -F "file=@${file}" "https://${srv}.gofile.io/uploadFile" || true)
+                fi
+              fi
+            fi
+
+            echo "$resp" | jq .
+            local page
+            page=$(echo "$resp" | jq -r '.data.downloadPage // .data.code // empty')
+            if [ -n "$page" ]; then
+              echo "$(basename "$file"): $page" | tee -a "$OUT_LINKS"
+            else
+              echo "WARNING: Failed to parse Gofile link for $(basename "$file")"
+            fi
+          }
+
+          upload_one "work/out/system-a04-patched.img.xz"
+          upload_one "work/out/SHA256SUMS.txt"
+
+          echo "=== Gofile Links ==="
+          cat "$OUT_LINKS" || true
 
       - name: Upload patched GSI artifact
         uses: actions/upload-artifact@v4
