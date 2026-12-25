@@ -109,7 +109,7 @@ jobs:
           git clone --depth=1 https://github.com/Doze-off/treble_app-doze.git || true
           git clone --depth=1 https://github.com/Doze-off/gsi-fix-lags.git || true
 
-      - name: Mount and apply overlays, vendor_overlay, and driver/prop tweaks
+      - name: Mount and apply Galaxy A04 compatibility patches
         run: |
           if ! sudo mount -t ext4 -o loop,rw work/system_raw.img work/mnt; then
             echo "=== Mount failed! dmesg output ==="
@@ -126,28 +126,42 @@ jobs:
           echo "=== Free space BEFORE copy ==="
           df -h work/mnt
 
+          CP_NO_CLOBBER="--update=none"
+          cp --update=none /dev/null /tmp/cp_test 2>/dev/null || CP_NO_CLOBBER="-n"
+          rm -f /tmp/cp_test
+
           # 1) Copy overlay APKs without overwriting duplicates
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
               echo "=== Copying overlays from $repo ==="
-              find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -exec sudo cp -n {} work/mnt/system/product/overlay/ \; || true
-              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" \) -exec cp -n {} work/vendor_pack/ \; || true
+              find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -exec sudo cp $CP_NO_CLOBBER {} work/mnt/system/product/overlay/ \; || true
+              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" \) -exec cp $CP_NO_CLOBBER {} work/vendor_pack/ \; || true
             fi
           done
 
-          # 2) Copy only overlay/xml/prop files into vendor_overlay (skip .git)
+          # 2) Copy overlay/xml/prop files into vendor_overlay (skip .git)
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
-              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" -o -name "*.prop" \) -exec sudo cp -n {} work/mnt/system/vendor_overlay/ \; || true
+              find "work/repos/$repo" -path "*/.git" -prune -o \( -name "*.apk" -o -name "*.xml" -o -name "*.prop" \) -exec sudo cp $CP_NO_CLOBBER {} work/mnt/system/vendor_overlay/ \; || true
             fi
           done
 
-          # 3) Copy TrebleApp once (skip duplicate copies)
-          for repo in treble_app_fork treble_app-doze; do
-            if [ -d "work/repos/$repo" ]; then
-              find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -exec sudo cp -n {} work/mnt/system/priv-app/ \; || true
-            fi
-          done
+          # 3) Place TrebleApp inside its proper priv-app directory only if missing
+          if [ ! -d "work/mnt/system/priv-app/TrebleApp" ]; then
+            sudo mkdir -p work/mnt/system/priv-app/TrebleApp
+            for repo in treble_app_fork treble_app-doze; do
+              if [ -d "work/repos/$repo" ]; then
+                APK_FOUND=$(find "work/repos/$repo" -path "*/.git" -prune -o -name "*.apk" -print -quit || true)
+                if [ -n "$APK_FOUND" ]; then
+                  sudo cp -f "$APK_FOUND" work/mnt/system/priv-app/TrebleApp/TrebleApp.apk
+                  break
+                fi
+              fi
+            done
+          fi
+
+          # Remove accidental stray root-level TrebleApp.apk if present from older runs
+          sudo rm -f work/mnt/system/priv-app/TrebleApp.apk || true
 
           echo "=== Free space AFTER copy ==="
           df -h work/mnt
@@ -170,12 +184,14 @@ jobs:
             echo "WARNING: Could not find LAG_PROP or BUILD_PROP for merging."
           fi
 
-          # 6) Fix permissions and list copied APKs
-          sudo chmod -R a+rX work/mnt/system/product/overlay work/mnt/system/vendor_overlay work/mnt/system/priv-app || true
-          echo "=== Copied priv-app APKs ==="
-          ls -lh work/mnt/system/priv-app/ || true
+          # 6) Fix permissions and verify TrebleApp placement
+          sudo find work/mnt/system/product/overlay work/mnt/system/vendor_overlay work/mnt/system/priv-app -type d -exec chmod 755 {} + || true
+          sudo find work/mnt/system/product/overlay work/mnt/system/vendor_overlay work/mnt/system/priv-app -type f -exec chmod 644 {} + || true
 
-          # 7) Package vendor_pack tar for separate inspection/flashing reference
+          echo "=== Copied priv-app entries ==="
+          ls -la work/mnt/system/priv-app/TrebleApp/ || true
+
+          # 7) Package vendor_pack tar for reference
           tar -cf work/out/a04-vendor-overlays-pack.tar -C work/vendor_pack . || true
 
           sudo umount work/mnt
