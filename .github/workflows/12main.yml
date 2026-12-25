@@ -15,6 +15,13 @@ on:
         description: "Upload patched image to Gofile.io"
         type: boolean
         default: true
+      compression_format:
+        description: "Max compression format: xz (extreme) or 7z (ultra lzma2)"
+        type: choice
+        default: "xz"
+        options:
+          - xz
+          - 7z
 
 permissions:
   contents: write
@@ -126,14 +133,27 @@ jobs:
 
           sudo umount work/mnt
 
-      - name: Repack sparse system image and compress
+      - name: Repack sparse system image and max compress
         run: |
+          # Shrink ext4 to minimum possible size to strip trailing empty blocks
           resize2fs -M work/system_raw.img || true
           e2fsck -fy work/system_raw.img || true
 
           img2simg work/system_raw.img work/out/system-a04-patched.img
-          xz -T0 -9 -k work/out/system-a04-patched.img
-          sha256sum work/out/system-a04-patched.img* > work/out/SHA256SUMS.txt
+
+          if [ "${{ inputs.compression_format }}" = "7z" ]; then
+            7z a -t7z -mx=9 -m0=lzma2 -md=64m -mfb=273 -ms=on \
+              work/out/system-a04-patched.img.7z work/out/system-a04-patched.img
+            rm -f work/out/system-a04-patched.img
+          else
+            # Maximum XZ compression (single-threaded extreme dictionary for smallest archive)
+            xz -9e --extreme --memlimit-compress=6G -k -f work/out/system-a04-patched.img
+            rm -f work/out/system-a04-patched.img
+          fi
+
+          echo "=== Compressed output sizes ==="
+          ls -lh work/out/
+          sha256sum work/out/system-a04-patched.* > work/out/SHA256SUMS.txt
 
       - name: Upload patched GSI to Gofile
         if: inputs.upload_gofile
@@ -177,7 +197,9 @@ jobs:
             fi
           }
 
-          upload_one "work/out/system-a04-patched.img.xz"
+          for f in work/out/system-a04-patched.*; do
+            [ -e "$f" ] && upload_one "$f"
+          done
           upload_one "work/out/SHA256SUMS.txt"
 
           echo "=== Gofile Links ==="
