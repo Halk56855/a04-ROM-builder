@@ -41,6 +41,7 @@ jobs:
             e2fsprogs \
             xz-utils \
             p7zip-full \
+            tar \
             file \
             git \
             curl \
@@ -49,7 +50,7 @@ jobs:
 
       - name: Download and unpack GSI
         run: |
-          mkdir -p work/mnt work/repos work/out
+          mkdir -p work/mnt work/repos work/out work/vendor_pack
           curl -L --fail --retry 3 -A "Mozilla/5.0" -o work/gsi.img.xz "${{ inputs.gsi_url }}"
 
           echo "=== Downloaded file info ==="
@@ -108,7 +109,7 @@ jobs:
           git clone --depth=1 https://github.com/Doze-off/treble_app-doze.git || true
           git clone --depth=1 https://github.com/Doze-off/gsi-fix-lags.git || true
 
-      - name: Mount and apply Galaxy A04 safe patches
+      - name: Mount and apply overlays, vendor_overlay, and driver/prop tweaks
         run: |
           if ! sudo mount -t ext4 -o loop,rw work/system_raw.img work/mnt; then
             echo "=== Mount failed! dmesg output ==="
@@ -116,26 +117,65 @@ jobs:
             exit 1
           fi
 
-          sudo mkdir -p work/mnt/system/product/overlay work/mnt/system/priv-app
+          # 1) Create target directories inside system
+          sudo mkdir -p \
+            work/mnt/system/product/overlay \
+            work/mnt/system/vendor_overlay \
+            work/mnt/system/priv-app \
+            work/mnt/system/etc/vintf
 
+          # 2) Copy overlay APKs (phh + doze) into system/product/overlay and mirror to vendor_overlay staging
           for repo in phh_overlay doze_overlay; do
             if [ -d "work/repos/$repo" ]; then
+              echo "=== Copying overlays from $repo ==="
               find "work/repos/$repo" -name "*.apk" -exec sudo cp -f {} work/mnt/system/product/overlay/ \;
+              find "work/repos/$repo" \( -name "*.apk" -o -name "*.xml" \) -exec cp -f {} work/vendor_pack/ \; || true
             fi
           done
 
-          if [ -d "work/repos/gsi-fix-lags" ]; then
-            echo "=== gsi-fix-lags files ==="
-            find "work/repos/gsi-fix-lags" -maxdepth 3 -type f
+          # 3) Copy vendor_hardware_overlay files/configs into vendor_overlay staging & system/vendor_overlay
+          for repo in phh_overlay doze_overlay; do
+            if [ -d "work/repos/$repo" ]; then
+              sudo cp -rn "work/repos/$repo"/* work/mnt/system/vendor_overlay/ 2>/dev/null || true
+            fi
+          done
+
+          # 4) Copy any prebuilt APKs from treble_app repos if present
+          for repo in treble_app_fork treble_app-doze; do
+            if [ -d "work/repos/$repo" ]; then
+              find "work/repos/$repo" -name "*.apk" -exec sudo cp -f {} work/mnt/system/priv-app/ \;
+            fi
+          done
+
+          # 5) Check rw-system.sh hook location
+          ls -la work/mnt/system/bin/rw-system.sh || true
+
+          # 6) Merge gsi-fix-lags system.prop into build.prop safely
+          LAG_PROP="work/repos/gsi-fix-lags/GSI Lags Fix Low device/system.prop"
+          BUILD_PROP="work/mnt/system/build.prop"
+          if [ -f "$LAG_PROP" ] && [ -f "$BUILD_PROP" ]; then
+            echo "=== Merging gsi-fix-lags system.prop ==="
+            {
+              echo ""
+              echo "# --- gsi-fix-lags (Low device) ---"
+              grep -E '^[[:space:]]*[A-Za-z0-9._-]+=' "$LAG_PROP" | sed 's/\r$//'
+            } | sudo tee -a "$BUILD_PROP" >/dev/null
+            sudo chmod 644 "$BUILD_PROP"
+          else
+            echo "WARNING: Could not find LAG_PROP or BUILD_PROP for merging."
           fi
 
-          ls -la work/mnt/system/bin/rw-system.sh || true
+          # 7) Fix permissions inside overlay/vendor_overlay folders
+          sudo chmod -R a+rX work/mnt/system/product/overlay work/mnt/system/vendor_overlay work/mnt/system/priv-app || true
+
+          # 8) Package vendor_pack tar for separate inspection/flashing reference
+          tar -cf work/out/a04-vendor-overlays-pack.tar -C work/vendor_pack . || true
 
           sudo umount work/mnt
 
       - name: Repack sparse system image and max compress
         run: |
-          # Shrink ext4 to minimum possible size to strip trailing empty blocks
+          e2fsck -fy work/system_raw.img || true
           resize2fs -M work/system_raw.img || true
           e2fsck -fy work/system_raw.img || true
 
@@ -146,14 +186,13 @@ jobs:
               work/out/system-a04-patched.img.7z work/out/system-a04-patched.img
             rm -f work/out/system-a04-patched.img
           else
-            # Maximum XZ compression (single-threaded extreme dictionary for smallest archive)
             xz -9e --extreme --memlimit-compress=6G -k -f work/out/system-a04-patched.img
             rm -f work/out/system-a04-patched.img
           fi
 
           echo "=== Compressed output sizes ==="
           ls -lh work/out/
-          sha256sum work/out/system-a04-patched.* > work/out/SHA256SUMS.txt
+          sha256sum work/out/system-a04-patched.* work/out/a04-vendor-overlays-pack.tar > work/out/SHA256SUMS.txt
 
       - name: Upload patched GSI to Gofile
         if: inputs.upload_gofile
@@ -197,7 +236,7 @@ jobs:
             fi
           }
 
-          for f in work/out/system-a04-patched.*; do
+          for f in work/out/system-a04-patched.* work/out/a04-vendor-overlays-pack.tar; do
             [ -e "$f" ] && upload_one "$f"
           done
           upload_one "work/out/SHA256SUMS.txt"
